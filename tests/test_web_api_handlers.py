@@ -1,0 +1,527 @@
+import tempfile
+import unittest
+from unittest.mock import patch, MagicMock
+from pathlib import Path
+
+from onecode.web.api import (
+    handle_onecode_project_status,
+    handle_onecode_project_init,
+    handle_onecode_runs_list,
+    handle_onecode_metrics,
+    handle_onecode_run_inspect,
+    handle_onecode_run_resume,
+    handle_onecode_plan_approval,
+    handle_onecode_verifier_presets,
+    handle_onecode_verifier_policy_get,
+    handle_onecode_verifier_policy_write,
+    handle_onecode_model_config_get,
+    handle_onecode_model_config_write,
+    handle_onecode_models_discover,
+    handle_onecode_gateway_adjudicate,
+    handle_onecode_doctor,
+    handle_onecode_audit_self,
+    handle_onecode_run_evidence,
+    read_json_document,
+    model_timeout_seconds_from_env,
+    parse_limit,
+    parse_window_seconds,
+    direct_chat_completion,
+    run_light_task
+)
+
+class TestWebApiHandlers(unittest.TestCase):
+    def test_duplicate_run_ids_return_conflict_during_survey_and_execution(self):
+        from onecode.kernel.run_id import RunIdConflict, reserve_run_id
+        from onecode.web.api_handlers import handle_chat_completion
+
+        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}], "metadata": {"run_id": "duplicate"}}
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}):
+            reserve_run_id(Path(tmp), "duplicate")
+            with patch("onecode.web.api.shell_read_survey", return_value={"reason": "model_provider_timeout"}):
+                payload, code = handle_chat_completion(body)
+            self.assertEqual(code, 409)
+            self.assertEqual(payload["error"]["type"], "run_id_already_exists")
+            self.assertFalse((Path(tmp) / ".onecode" / "runs" / "duplicate").exists())
+            with patch(
+                "onecode.web.api_handlers.prepare_shell_model_call", return_value={"task": "repair", "extras": {}},
+            ), patch("onecode.web.api.run_model_task", side_effect=RunIdConflict()):
+                payload, code = handle_chat_completion(body)
+            self.assertEqual(code, 409)
+            self.assertEqual(payload["error"]["type"], "run_id_already_exists")
+
+    def test_task_provider_timeout_maps_to_gateway_timeout(self):
+        from onecode.kernel.model_provider import ModelProviderTimeout
+        from onecode.web.api_handlers import handle_chat_completion
+
+        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}]}
+        with patch.dict("os.environ", {}, clear=True), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api_handlers.prepare_shell_model_call", return_value={"task": "repair", "extras": {}},
+        ), patch("onecode.web.api.run_model_task", side_effect=ModelProviderTimeout("timeout")):
+            payload, code = handle_chat_completion(body)
+        self.assertEqual(code, 504)
+        self.assertEqual(payload["error"]["type"], "model_provider_timeout")
+
+    def test_stream_timeout_raised_by_task_after_first_turn(self):
+        from onecode.web.api_handlers import stream_chat_completion
+
+        def fail_after_turn(task, *, on_turn, **kwargs):
+            on_turn({"turn_index": 1, "action": {"action_type": "read_file"}})
+            raise TimeoutError("timeout")
+
+        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}]}
+        chunks = []
+        with patch.dict("os.environ", {}, clear=True), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api_handlers.prepare_shell_model_call", return_value={"task": "repair", "extras": {}},
+        ), patch("onecode.web.api.run_model_task", side_effect=fail_after_turn):
+            payload, code = stream_chat_completion(body, chunks.append)
+        self.assertEqual(code, 504)
+        self.assertEqual(payload["error"]["type"], "model_provider_timeout")
+        self.assertEqual(len(chunks), 3)
+        self.assertIn(b"event: error", chunks[1])
+        self.assertEqual(chunks[-1], b"data: [DONE]\n\n")
+
+    def test_chat_timeout_before_streaming_returns_structured_error(self):
+        from onecode.web.api_handlers import handle_chat_completion, stream_chat_completion
+
+        body = {"messages": [{"role": "user", "content": "Hello"}], "metadata": {"onecode_mode": "chat"}}
+        chunks = []
+        with patch.dict("os.environ", {"ONECODE_MODEL_TIMEOUT_SECONDS": "13"}, clear=True), patch(
+            "onecode.web.api.read_model_config", return_value={},
+        ), patch("onecode.web.api.direct_chat_completion", side_effect=TimeoutError("timeout")) as chat:
+            for streaming in (False, True):
+                with self.subTest(streaming=streaming):
+                    payload, code = stream_chat_completion(body, chunks.append) if streaming else handle_chat_completion(body)
+                    self.assertEqual(code, 504)
+                    self.assertEqual(payload["error"]["type"], "model_provider_timeout")
+                    self.assertEqual(chat.call_args.kwargs["timeout_seconds"], 13)
+                    self.assertEqual(chunks, [])
+
+    def test_stream_emits_a_single_terminal_error_after_tool_event(self):
+        from onecode.web.api_handlers import stream_chat_completion
+
+        def fail_after_turn(body, on_turn):
+            on_turn({"turn_index": 1, "action": {"action_type": "read_file"}})
+            return {"error": {"type": "model_provider_timeout", "message": "offline timeout"}}, 504
+
+        chunks = []
+        with patch("onecode.web.api_handlers.handle_chat_completion", side_effect=fail_after_turn):
+            payload, code = stream_chat_completion({}, chunks.append)
+        self.assertEqual(code, 504)
+        self.assertEqual(payload["error"]["type"], "model_provider_timeout")
+        self.assertEqual(len(chunks), 3)
+        self.assertIn(b"event: terminal_step", chunks[0])
+        self.assertIn(b"event: error", chunks[1])
+        self.assertIn(b"offline timeout", chunks[1])
+        self.assertEqual(chunks[-1], b"data: [DONE]\n\n")
+
+    def test_plan_approval_uses_configured_http_timeout_for_execution_and_repair(self):
+        from onecode.kernel.approval_plans import persist_approval_plan
+        from onecode.kernel.model_provider import ModelPlan, ModelPlanAsset
+        from onecode.kernel.verifier import VerifierResult
+
+        for env, expected_timeout in (
+            ({"ONECODE_MODEL_TIMEOUT_SECONDS": "13"}, 13.0),
+            ({}, 60.0),
+        ):
+            with self.subTest(phase="execute", env=env), tempfile.TemporaryDirectory() as tmp:
+                workspace = Path(tmp)
+                home = workspace / ".onecode-home"
+                with patch.dict(
+                    "os.environ",
+                    {
+                        "ONECODE_HOME": str(home),
+                        "ONECODE_WORKSPACE_ROOT": tmp,
+                        "ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp,
+                        **env,
+                    },
+                    clear=True,
+                ), patch(
+                    "onecode.web.api.execute_model_plan",
+                    return_value={"status": "completed", "assets": []},
+                ) as execute_plan:
+                    stored = persist_approval_plan(
+                        workspace,
+                        ModelPlan(task="write", assets=[ModelPlanAsset(path="src/app.py", content="VALUE = 1\n")]),
+                        model_metadata={"model": "m"},
+                    )
+                    payload, status = handle_onecode_plan_approval(
+                        stored.plan_id,
+                        {"workspace": tmp, "approved": True},
+                    )
+                self.assertEqual(status, 200)
+                self.assertEqual(payload["status"], "completed")
+                self.assertEqual(execute_plan.call_args.kwargs["http_timeout_seconds"], expected_timeout)
+
+        failed = VerifierResult(
+            id="python-unittest",
+            status="failed",
+            reason="verifier_failed",
+            failure_kind="command_failed",
+            exit_code=1,
+            duration_ms=1,
+            stdout_tail="",
+            stderr_tail="AssertionError",
+            stdout_sha256="0" * 64,
+            stderr_sha256="0" * 64,
+            cwd=".",
+            command=["python3", "-m", "unittest"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            home = workspace / ".onecode-home"
+            (workspace / "tests").mkdir()
+            (workspace / "tests" / "test_app.py").write_text("import unittest\n", encoding="utf-8")
+            with patch.dict(
+                "os.environ",
+                {
+                    "ONECODE_HOME": str(home),
+                    "ONECODE_WORKSPACE_ROOT": tmp,
+                    "ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp,
+                    "ONECODE_MODEL_TIMEOUT_SECONDS": "13",
+                },
+                clear=True,
+            ), patch(
+                "onecode.kernel.verifier.run_verifier",
+                return_value=failed,
+            ), patch(
+                "onecode.web.api.run_model_task",
+                return_value={"status": "halted", "reason": "approval_required"},
+            ) as run_model:
+                stored = persist_approval_plan(
+                    workspace,
+                    ModelPlan(task="fix src/app.py", assets=[ModelPlanAsset(path="src/app.py", content="VALUE = 1\n")]),
+                    model_metadata={"model": "m"},
+                )
+                payload, status = handle_onecode_plan_approval(
+                    stored.plan_id,
+                    {"workspace": tmp, "approved": True},
+                )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["reason"], "approval_required")
+            self.assertEqual(run_model.call_args.kwargs["http_timeout_seconds"], 13.0)
+
+    def test_plan_approval_invalid_timeout_returns_503_without_claiming_plan_and_allows_rejection(self):
+        from onecode.kernel.approval_plans import persist_approval_plan
+        from onecode.kernel.model_provider import ModelPlan, ModelPlanAsset
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            home = workspace / ".onecode-home"
+            base_env = {
+                "ONECODE_HOME": str(home),
+                "ONECODE_WORKSPACE_ROOT": tmp,
+                "ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp,
+            }
+            with patch.dict("os.environ", base_env, clear=True):
+                stored = persist_approval_plan(
+                    workspace,
+                    ModelPlan(task="write", assets=[ModelPlanAsset(path="src/app.py", content="VALUE = 1\n")]),
+                    model_metadata={"model": "m"},
+                )
+            executing_dir = workspace / ".onecode" / "executing-plans"
+            for bad_timeout in ("0", "601", "abc"):
+                with self.subTest(bad_timeout=bad_timeout), patch.dict(
+                    "os.environ",
+                    {**base_env, "ONECODE_MODEL_TIMEOUT_SECONDS": bad_timeout},
+                    clear=True,
+                ):
+                    payload, status = handle_onecode_plan_approval(
+                        stored.plan_id,
+                        {"workspace": tmp, "approved": True},
+                    )
+                self.assertEqual(status, 503)
+                self.assertEqual(payload["error"]["type"], "invalid_model_timeout")
+                self.assertTrue(stored.path.exists())
+                self.assertFalse(executing_dir.exists() and any(executing_dir.iterdir()))
+
+            with patch.dict(
+                "os.environ",
+                {**base_env, "ONECODE_MODEL_TIMEOUT_SECONDS": "0"},
+                clear=True,
+            ):
+                payload, status = handle_onecode_plan_approval(
+                    stored.plan_id,
+                    {"workspace": tmp, "approved": False},
+                )
+            self.assertEqual(status, 200)
+            self.assertEqual(payload["status"], "cancelled")
+            self.assertEqual(payload["reason"], "approval_rejected")
+
+    @patch('onecode.web.api.workspace_from_value')
+    def test_handle_project_status_error(self, mock_wf):
+        mock_wf.side_effect = ValueError("bad")
+        res, code = handle_onecode_project_status({})
+        self.assertEqual(code, 400)
+        self.assertEqual(res["error"]["message"], "bad")
+
+    @patch('onecode.web.api.workspace_from_value')
+    @patch('onecode.web.api.project_status_payload')
+    @patch('subprocess.run')
+    def test_handle_project_init(self, mock_run, mock_payload, mock_wf):
+        mock_wf.return_value = Path("/tmp/mock")
+        mock_payload.return_value = {"ok": True}
+        res, code = handle_onecode_project_init({"git": True, "verifierPolicy": True})
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.workspace_from_value')
+    def test_handle_runs_list_error(self, mock_wf):
+        mock_wf.side_effect = ValueError("bad")
+        res, code = handle_onecode_runs_list({})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.workspace_from_value')
+    @patch('onecode.web.api.list_runs')
+    @patch('onecode.web.api.attach_shell_projection_to_runs_payload')
+    def test_handle_runs_list_success(self, mock_attach, mock_list, mock_wf):
+        mock_wf.return_value = Path("/tmp/mock")
+        mock_list.return_value = {"runs": [{"id": 1}, {"id": 2}]}
+        mock_attach.return_value = {"runs": [{"id": 2}]}
+        res, code = handle_onecode_runs_list({"limit": 1})
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.workspace_from_value')
+    def test_handle_metrics_error(self, mock_wf):
+        mock_wf.side_effect = ValueError("bad")
+        res, code = handle_onecode_metrics({})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.workspace_from_value')
+    @patch('onecode.web.api.global_wal_metrics_summary')
+    def test_handle_metrics_success(self, mock_wal, mock_wf):
+        mock_wf.return_value = Path("/tmp/mock")
+        mock_wal.return_value = {"data": 1}
+        res, code = handle_onecode_metrics({"window_seconds": 3600})
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.validate_run_id')
+    def test_handle_run_inspect_error(self, mock_val):
+        mock_val.side_effect = ValueError("bad run id")
+        res, code = handle_onecode_run_inspect("123", {})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.validate_run_id')
+    @patch('onecode.web.api.workspace_from_value')
+    @patch('onecode.web.api.inspect_run')
+    @patch('onecode.web.api.attach_shell_projection')
+    def test_handle_run_inspect_success(self, mock_attach, mock_inspect, mock_wf, mock_val):
+        mock_val.return_value = "123"
+        mock_wf.return_value = Path("/tmp")
+        mock_inspect.return_value = (0, {"run": 1})
+        mock_attach.return_value = {"run": 1, "attached": True}
+        res, code = handle_onecode_run_inspect("123", {})
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.validate_run_id')
+    def test_handle_run_resume_error(self, mock_val):
+        mock_val.side_effect = ValueError("bad")
+        res, code = handle_onecode_run_resume("123", {})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.workspace_from_value')
+    def test_handle_plan_approval_error(self, mock_wf):
+        res, code = handle_onecode_plan_approval("abc", {"approved": "not_bool"})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.verifier_policy_presets_summary')
+    def test_verifier_presets(self, mock_pre):
+        mock_pre.return_value = {"presets": []}
+        res, code = handle_onecode_verifier_presets()
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.workspace_from_value')
+    def test_handle_verifier_policy_get_error(self, mock_wf):
+        mock_wf.side_effect = ValueError("bad")
+        res, code = handle_onecode_verifier_policy_get({})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.workspace_from_value')
+    def test_handle_verifier_policy_write_error(self, mock_wf):
+        mock_wf.side_effect = ValueError("bad")
+        res, code = handle_onecode_verifier_policy_write({})
+        self.assertEqual(code, 400)
+
+    @patch('onecode.web.api.read_model_config')
+    def test_model_config_get(self, mock_read):
+        mock_read.return_value = {"config": 1}
+        res, code = handle_onecode_model_config_get()
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.write_model_config')
+    def test_model_config_write(self, mock_write):
+        mock_write.return_value = {"config": 2}
+        res, code = handle_onecode_model_config_write({})
+        self.assertEqual(code, 200)
+
+    def test_models_discover_error(self):
+        res, code = handle_onecode_models_discover({})
+        self.assertEqual(code, 400)
+
+    def test_gateway_adjudicate_error(self):
+        res, code = handle_onecode_gateway_adjudicate({})
+        self.assertEqual(code, 503)
+
+    @patch('onecode.web.api.run_doctor')
+    def test_doctor(self, mock_doctor):
+        mock_doctor.return_value = {"ok": True}
+        res, code = handle_onecode_doctor()
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.audit_self')
+    def test_audit_self(self, mock_audit):
+        mock_audit.return_value = {"audit": True}
+        res, code = handle_onecode_audit_self()
+        self.assertEqual(code, 200)
+
+    @patch('onecode.web.api.validate_run_id')
+    @patch('onecode.web.api.workspace_from_value')
+    @patch('onecode.web.api.inspect_run')
+    @patch('onecode.web.api.attach_shell_projection')
+    def test_run_evidence_wal_only(self, mock_attach, mock_inspect, mock_wf, mock_val):
+        mock_val.return_value = "123"
+        mock_wf.return_value = Path("/tmp")
+        mock_inspect.return_value = (0, {"run": 1})
+        mock_attach.return_value = {"evidence_mode": "wal", "wal_path": "/wal"}
+        res, code = handle_onecode_run_evidence("123", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["ledger_error"], "wal_only")
+
+    @patch('onecode.web.api.validate_run_id')
+    @patch('onecode.web.api.workspace_from_value')
+    @patch('onecode.web.api.inspect_run')
+    @patch('onecode.web.api.attach_shell_projection')
+    @patch('onecode.web.api.PathGuard.resolve_contained')
+    @patch('onecode.web.api.read_json_document')
+    def test_run_evidence_success(self, mock_read, mock_guard, mock_attach, mock_inspect, mock_wf, mock_val):
+        mock_val.return_value = "123"
+        mock_wf.return_value = Path("/tmp")
+        mock_inspect.return_value = (0, {"run": 1})
+        mock_attach.return_value = {"ledger_path": "l", "manifest_path": "m"}
+        mock_guard.return_value = Path("/tmp/mock")
+        mock_read.side_effect = [
+            ({"l": 1}, None),
+            ({"checkpoints": [{"path": "c"}]}, None),
+            ({"c": 1}, None)
+        ]
+        res, code = handle_onecode_run_evidence("123", {})
+        self.assertEqual(code, 200)
+        self.assertEqual(res["ledger"], {"l": 1})
+
+
+    def test_read_json_document(self):
+        # mock missing
+        val, err = read_json_document(Path("/does_not_exist"))
+        self.assertEqual(err, "missing_file")
+
+        # mock invalid
+        with patch.object(Path, 'read_text', return_value="not json"):
+            val, err = read_json_document(Path("/mock"))
+            self.assertEqual(err, "invalid_json")
+
+        # mock not dict
+        with patch.object(Path, 'read_text', return_value="[]"):
+            val, err = read_json_document(Path("/mock"))
+            self.assertEqual(err, "not_object")
+
+    @patch('os.environ.get')
+    def test_model_timeout_seconds(self, mock_get):
+        mock_get.return_value = "abc"
+        with self.assertRaises(ValueError):
+            model_timeout_seconds_from_env()
+
+    def test_parse_limit(self):
+        self.assertEqual(parse_limit(False), 20)
+        self.assertEqual(parse_limit("abc"), 20)
+        self.assertEqual(parse_limit(150), 100)
+
+    def test_parse_window(self):
+        self.assertEqual(parse_window_seconds(False), 60)
+        self.assertEqual(parse_window_seconds("abc"), 60)
+
+    @patch('onecode.web.api.run_task')
+    def test_run_light_task(self, mock_run):
+        mock_run.return_value = {"res": 1}
+        res = run_light_task("task", workspace=Path("/tmp"))
+        self.assertEqual(res, {"res": 1})
+
+    @patch("onecode.kernel.http_safety.urllib.request.OpenerDirector.open")
+    @patch('onecode.web.api.api_key_from_env')
+    @patch('onecode.web.api.build_provider_config')
+    def test_direct_chat_completion(self, mock_build, mock_key, mock_url):
+        mock_config = MagicMock()
+        mock_config.model = "m"
+        mock_config.endpoint = "http://e"
+        mock_build.return_value = mock_config
+        mock_key.return_value = "key"
+
+        mock_response = MagicMock()
+        mock_response.read.return_value = b'{"choices": [{"message": {"content": "hello"}}]}'
+        mock_url.return_value.__enter__.return_value = mock_response
+
+        res = direct_chat_completion([{"role": "user", "content": "hi"}], model="m", provider_kind="pk", endpoint="http://e")
+        self.assertEqual(res, "hello")
+
+    @patch("onecode.kernel.http_safety.urllib.request.OpenerDirector.open")
+    @patch('onecode.web.api.api_key_from_env')
+    @patch('onecode.web.api.build_provider_config')
+    def test_direct_chat_completion_timeout(self, mock_build, mock_key, mock_url):
+        mock_config = MagicMock()
+        mock_config.model = "m"
+        mock_config.endpoint = "http://e"
+        mock_build.return_value = mock_config
+        mock_key.return_value = "key"
+        
+        mock_url.side_effect = TimeoutError("timeout")
+        with self.assertRaises(TimeoutError):
+            direct_chat_completion([{"role": "user", "content": "hi"}], model="m", provider_kind="pk", endpoint="http://e")
+
+    @patch.dict("os.environ", {"ONECODE_EXTENDED_TELEMETRY": "0"})
+    def test_terminal_chunk_projects_neutral_and_legacy_turns(self):
+        from onecode.web.api_handlers import tool_turn_chunk
+
+        common = {
+            "turn": 3,
+            "action": {"action_type": "read_file", "path": "test.py"},
+            "observation": {"status": "ok"},
+            "discrete_status_code": 17,
+        }
+        for fields in (
+            {"event_schema_version": 2, "outcome_status_code": 63},
+            {"state_code": 63, "outcome_state_code": 63, "spatial_vector": {"coords": []}},
+        ):
+            with self.subTest(fields=fields):
+                chunk = tool_turn_chunk({**common, **fields})
+                self.assertNotIn("\u5366\u8c61", chunk["choices"][0]["delta"]["content"])
+                self.assertEqual(chunk["onecode"], {
+                    **common, "event": "terminal_step", "event_schema_version": 2,
+                    "status": "ok", "reason": None, "outcome_status_code": 63,
+                })
+
+    @patch.dict("os.environ", {"ONECODE_EXTENDED_TELEMETRY": "1"})
+    def test_tool_turn_chunk_with_spatial_vector(self):
+        from onecode.web.api_handlers import tool_turn_chunk, _sse_bytes
+        turn = {
+            "turn": 3,
+            "action": {"action_type": "command", "command": ["pytest"]},
+            "observation": {"status": "ok", "exit_code": 0},
+            "state_code": 63,
+            "spatial_vector": {
+                "coords": [1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+                "task_energy": 0.0,
+                "angular_momentum_15d": [0.0] * 15,
+                "project_3d": [0.5, 0.5, 0.5],
+            },
+        }
+        chunk = tool_turn_chunk(turn)
+        self.assertIn("onecode", chunk)
+        self.assertEqual(chunk["onecode"]["turn"], 3)
+        self.assertNotIn("spatial_vector", chunk["onecode"])
+
+        raw_bytes = _sse_bytes(chunk, event="terminal_step")
+        decoded = raw_bytes.decode("utf-8")
+        self.assertTrue(decoded.startswith("event: terminal_step\ndata: "))
+        self.assertNotIn('"spatial_vector"', decoded)
+
+if __name__ == '__main__':
+    unittest.main()

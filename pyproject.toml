@@ -1,0 +1,77 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "onecode-kernel"
+version = "1.1.1"
+description = "Local-first deterministic agent kernel with guarded model plan execution"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "GPL-3.0-only"
+license-files = ["LICENSE"]
+dependencies = []
+
+[project.optional-dependencies]
+tui = [
+    "textual==8.2.7",
+]
+dev = [
+    "ruff>=0.8",
+    "coverage>=7",
+    "mypy>=1.13",
+]
+
+[project.scripts]
+onecode = "onecode.cli:main"
+
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+"onecode.tui" = ["styles.tcss"]
+"onecode.contracts" = ["*.json"]
+
+[tool.ruff]
+target-version = "py311"
+line-length = 120
+src = ["src", "tests", "scripts"]
+
+[tool.ruff.lint]
+select = [
+    "E711",
+    "E712",
+    "E713",
+    "E714",
+    "E721",
+    "E722",
+    "E9",
+    "F",
+    "W6",
+    "B006",
+    "B008",
+    "B011",
+    "B015",
+    "B018",
+    "B023",
+    "B026",
+    "B028",
+]
+
+[tool.coverage.run]
+source = ["onecode"]
+branch = false
+
+[tool.coverage.report]
+fail_under = 75
+show_missing = false
+skip_empty = true
+
+[tool.mypy]
+python_version = "3.11"
+files = ["src"]
+warn_unused_configs = true
+check_untyped_defs = true

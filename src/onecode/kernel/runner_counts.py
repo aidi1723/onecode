@@ -1,0 +1,79 @@
+"""Conservative selected-test counts for native runner summaries."""
+import json
+import re
+
+
+def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: int) -> tuple[int, int] | None:
+    text = stdout + '\n' + stderr
+    if runner == 'cargo':
+        rows = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;', text, re.MULTILINE)
+        if not rows:
+            return None
+        if any((row[0] == 'ok') != (int(row[2]) == 0) for row in rows):
+            return None
+        passed = sum(int(row[1]) for row in rows)
+        failed = sum(int(row[2]) for row in rows)
+        total = passed + failed + sum(int(row[3]) for row in rows)
+    elif runner == 'go':
+        cases: dict[tuple[str, str], str] = {}
+        running: set[tuple[str, str]] = set()
+        packages: dict[str, str] = {}
+        json_events = False
+        for line in stdout.splitlines():
+            try:
+                item = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(item, dict) or 'Action' not in item:
+                continue
+            json_events = True
+            package, test, action = str(item.get('Package', '')), item.get('Test'), item['Action']
+            key = (package, str(test))
+            if test and action == 'run':
+                if key in running:
+                    return None
+                running.add(key)
+            if action in {'pass', 'fail', 'skip'}:
+                if test:
+                    if key in cases:
+                        return None
+                    cases[key] = action
+                else:
+                    if package in packages:
+                        return None
+                    packages[package] = action
+        if json_events:
+            if set(cases) != running or any(package not in packages for package, _ in cases):
+                return None
+            if exit_code == 0 and any(value == 'fail' for value in packages.values()):
+                return None
+            if exit_code != 0 and not any(value == 'fail' for value in packages.values()):
+                return None
+        else:
+            rows = re.findall(r'^--- (PASS|FAIL|SKIP): ([^\s]+)', text, re.MULTILINE)
+            cases = {('', name): status.lower() for status, name in rows}
+            if len(rows) != len(cases):
+                return None
+            if exit_code == 0 and re.search(r'^FAIL(?:\s|$)', text, re.MULTILINE):
+                return None
+        if not cases:
+            return None
+        passed = sum(status == 'pass' for status in cases.values())
+        failed = sum(status == 'fail' for status in cases.values())
+        total = len(cases)
+    elif runner == 'npm':
+        summaries = re.findall(r'^Tests:\s*(.+)$', text, re.MULTILINE)
+        if len(summaries) != 1:
+            return None
+        entries = re.findall(r'(\d+)\s+(passed|failed|skipped|todo|total)', summaries[0])
+        labels = {label: int(count) for count, label in entries}
+        if len(labels) != len(entries):
+            return None
+        if 'total' not in labels or sum(labels.get(label, 0) for label in ('passed', 'failed', 'skipped', 'todo')) != labels['total']:
+            return None
+        passed, failed, total = labels.get('passed', 0), labels.get('failed', 0), labels['total']
+    else:
+        return None
+    if exit_code == 0 and failed or exit_code != 0 and not failed:
+        return None
+    return passed, total
