@@ -5,6 +5,7 @@
 - **[README](../README.md)** - Project overview, `onecode-kernel` installation, quick start, and verified benchmark scope
 - **[SECURITY.md](../SECURITY.md)** - Vulnerability reporting policy & runtime trust boundary overview
 - **[SECURITY_ARCHITECTURE.md](SECURITY_ARCHITECTURE.md)** - Six-layer defense-in-depth architecture & reproducible 22-vector adversarial suite (`22/22` verified)
+- **[BENCHMARKS.md](BENCHMARKS.md)** - Offline deterministic suites (`security_benchmark`, `bench_industrial`, `token_projection_benchmark`), live multi-file holdouts (`hard_v1`, `unseen_v2`), and SWE-bench Lite adapter guide
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** - System architecture diagrams, runtime flow, and 64-state transition model
 - **[CLI_REFERENCE.md](CLI_REFERENCE.md)** - Complete CLI reference (`run`, `run-plan`, `run-model`, `inspect`, `list-runs`, `doctor`, `math-audit`, `serve`, `tui`)
 - **[DESIGN.md](../DESIGN.md)** - Interactive TUI and local HTTP API design contracts

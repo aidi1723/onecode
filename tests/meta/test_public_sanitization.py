@@ -10,7 +10,7 @@ import re
 import unittest
 
 
-_SKIP_PARTS = {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
+_SKIP_PARTS = {".git", ".venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", "build", "dist"}
 _SKIP_SUFFIXES = {".pyc", ".pyo", ".png", ".jpg", ".jpeg", ".gif", ".whl", ".zip", ".tar", ".gz"}
 
 _META_ZH = (
@@ -136,6 +136,9 @@ _META_EN = (
     "bur" + "eau",
     "astro" + "log",
     "na" + "tal",
+    "qian_" + "gang",
+    "classical_" + "jiji",
+    "zhi_" + "gua",
 )
 _PRIVACY_TOKENS = (
     "/Vol" + "umes/",
@@ -168,7 +171,7 @@ class PublicSanitizationTests(unittest.TestCase):
             if not path.is_file():
                 continue
             rel = path.relative_to(root)
-            if any(part in _SKIP_PARTS for part in rel.parts):
+            if any(part in _SKIP_PARTS or part.endswith(".egg-info") for part in rel.parts):
                 continue
             if path.suffix.lower() in _SKIP_SUFFIXES:
                 continue

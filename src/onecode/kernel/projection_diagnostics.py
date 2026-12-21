@@ -48,7 +48,7 @@ def evidence_remediation_step(code: int, evidence: Mapping[str, Any], *, verifie
     action = actions[target] if target is not None else 'report_verified_evidence'
     if target == 1 and not verifier_available:
         action = 'static_contract_recheck'
-    return {'source_code': code, 'target_line': target, 'zhi_gua_code': code,
+    return {'source_code': code, 'target_line': target, 'target_code': code,
             'remediation_action': action, 'measurement_state': states[target] if target is not None else 'verified_goal',
             'authority': 'advisory_only', 'projection_is_verdict': False,
             'unsatisfied_count': 6 - code.bit_count(), 'unsatisfied_after': 6 - code.bit_count(),

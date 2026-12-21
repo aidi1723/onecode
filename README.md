@@ -322,6 +322,8 @@ Full options & environment variables: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE
 > `*` Baseline counts are author-run records (`claims_mainstream_parity: false`; comparator raw logs are not bundled) and may include retries/tuning. The visible rows sum to 152; this subtotal does not independently establish an eight-tier aggregate. See *Empirical Scope & Re-Verification Boundaries* above for clean unassisted `Task 4` limits.
 > `*` 基线数量来自作者本地实测记录（`claims_mainstream_parity: false`；未归档对照方原始日志），可能包含重试与调优。当前可见分项之和为 152；该小计本身不足以证明“8 个层级”总计。洁净工作区无提示 `Task 4` 复测边界见上文。
 
+For reproducible offline suites, multi-file holdout runners (`hard_v1`, `unseen_v2`), and SWE-bench Lite commands, see **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
+
 ---
 
 ## Community / 社区认可与交流

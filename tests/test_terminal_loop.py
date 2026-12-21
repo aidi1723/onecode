@@ -2152,7 +2152,9 @@ class TestTerminalModelLoopIntegration(unittest.TestCase):
                     state_code=63,
                 )
             )
-            with patch.dict(os.environ, {"ONECODE_RUN_COMMAND_SANDBOX": "auto"}):
+            with patch.dict(os.environ, {"ONECODE_RUN_COMMAND_SANDBOX": "auto"}), patch(
+                "onecode.kernel.execution_tools._docker_daemon_ready", return_value=False
+            ):
                 observation = session.execute_action(TerminalAction("finish", explanation="done"))
         self.assertEqual(observation.status, "ok", observation.stderr)
         self.assertTrue(session.is_finished)

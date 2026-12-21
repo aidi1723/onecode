@@ -152,10 +152,11 @@ class TestTerminalTargetSessions(unittest.TestCase):
         self.assertNotEqual(result["status"], "completed")
 
     def test_sandbox_denial_invalidates_earlier_full_target(self):
-        def hook(index, _action):
-            if index == 3:
-                os.environ["ONECODE_RUN_COMMAND_SANDBOX"] = "required"
-        result = self.run_actions([READ, repair(), command(FULL), command(FULL), FINISH], hook=hook)
+        with patch("onecode.kernel.execution_tools._docker_daemon_ready", return_value=False):
+            def hook(index, _action):
+                if index == 3:
+                    os.environ["ONECODE_RUN_COMMAND_SANDBOX"] = "required"
+            result = self.run_actions([READ, repair(), command(FULL), command(FULL), FINISH], hook=hook)
         commands = [s for s in result["steps"] if s["action"]["action_type"] == "command"]
         self.assertEqual(commands[0]["observation"]["exit_code"], 0)
         self.assertEqual(commands[1]["observation"]["reason"], "sandbox_required")
@@ -164,7 +165,9 @@ class TestTerminalTargetSessions(unittest.TestCase):
         self.assert_unverified(result)
 
     def test_declared_target_sandbox_denial_can_finish_only_unverified(self):
-        with patch.dict(os.environ, {"ONECODE_RUN_COMMAND_SANDBOX": "required"}):
+        with patch.dict(os.environ, {"ONECODE_RUN_COMMAND_SANDBOX": "required"}), patch(
+            "onecode.kernel.execution_tools._docker_daemon_ready", return_value=False
+        ):
             result = self.run_actions([READ, repair(), command(FULL), FINISH])
         self.assertEqual(result["status"], "completed", result)
         self.assertTrue(result["sandbox_denied"])

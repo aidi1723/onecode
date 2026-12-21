@@ -135,6 +135,9 @@ def sandbox_command_available(workspace: Path) -> bool:
     if key not in _PROBE_CACHE:
         from onecode.kernel.execution_tools import _run_command
 
-        code, _stdout, stderr = _run_command([sys.executable, "-c", "print(1)"], workspace, 10)
-        _PROBE_CACHE[key] = code == 0 and stderr.strip() != "sandbox_required"
+        try:
+            code, _stdout, stderr = _run_command([sys.executable, "-c", "print(1)"], workspace, 10)
+            _PROBE_CACHE[key] = code == 0 and stderr.strip() != "sandbox_required"
+        except (OSError, subprocess.TimeoutExpired):
+            _PROBE_CACHE[key] = False
     return _PROBE_CACHE[key]

@@ -82,10 +82,18 @@ class ArchitectureDagTests(unittest.TestCase):
             "terminal_tamper_guard",
             "terminal_prompt_projection",
             "terminal_static_contracts",
+            "terminal_types",
+            "terminal_evidence",
+            "terminal_actions",
             "terminal_loop",
         )
         edges = _extract_kernel_edges(terminal_mods)
         self.assertIsNone(_find_cycle(edges), f"Cycle in terminal_* DAG: {edges}")
+
+    def test_terminal_loop_stays_decomposed(self) -> None:
+        path = Path("src/onecode/kernel/terminal_loop.py")
+        line_count = len(path.read_text(encoding="utf-8").splitlines())
+        self.assertLess(line_count, 1800, f"terminal_loop.py grew to {line_count} lines")
 
     def test_governance_types_exports_neutral_typed_dicts(self) -> None:
         for name in ("TurnBudgetEstimate", "WorkloadEnvelope", "KineticSamplingParams"):

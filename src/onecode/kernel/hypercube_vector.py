@@ -132,16 +132,16 @@ class StateVector6D:
         code = 0
         for i, val in enumerate(self.coords):
             healthy = val > 0.0 and self.confidence[i] > 0.0
-            is_yang = healthy if (i % 2 == 0) else (not healthy)
-            if is_yang:
+            is_high = healthy if (i % 2 == 0) else (not healthy)
+            if is_high:
                 code |= 1 << i
         return code
 
     def to_dual_status_projection(self) -> dict[str, int]:
         """Return both monopolar (63 peak) and alternating (21 peak) state codes."""
         return {
-            "qian_gang_code": self.to_discrete_status_code(),
-            "classical_jiji_code": self.to_classical_line_code(),
+            "monopolar_status_code": self.to_discrete_status_code(),
+            "alternating_status_code": self.to_classical_line_code(),
             "dual_mask": 0b101010,
         }
 
