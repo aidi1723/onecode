@@ -135,3 +135,43 @@ When publishing benchmark results from OneCode runs, always report:
 3. **Token accounting (`usage_unresolved`)**: Separate real provider-reported prompt/completion tokens from heuristic `chars / 4` estimates; flag any trial where the endpoint omitted usage fields.
 4. **Execution environment & flags**: Record exact commit hash, model ID, endpoint type, `--max-turns`, `--density`, `--agent-mode`, and sandbox mode (`docker` vs `host`).
 5. **No synthetic conflation**: Do not present offline synthetic byte reductions or author-run N100 single-module baselines as universal parity with frontier hosted agents.
+
+---
+
+## 5. Recorded Live Holdout Baseline (`v1.2`, commit `447fe6f`)
+
+Desensitized single-repeat (`repeats=1`) live baseline executed against an OpenAI-compatible endpoint serving `deepseek-v4.1-flash` with exact provider-reported token usage (`prompt_tokens + completion_tokens == total_tokens` across all 8 trials).
+
+### Run Configuration
+
+- **Kernel commit**: `447fe6f` (`v1.2` post-DAG refactor)
+- **Model**: `deepseek-v4.1-flash` (OpenAI-compatible chat completions, `ONECODE_STREAM_CHAT=1`)
+- **Flags**: `--repeats 1 --max-turns 25 --adaptive-budget --density compact --sandbox host` (local trusted workspace; Docker offline)
+- **Guardrails**: `test_files_untampered` enforced via baseline SHA-256 snapshots of `tests/`; `provider_retries = 0`, `runner_probe_turns = 0`, `repeated_read_count = 0` across all 8 trials
+
+### Suite 1: `hard_v1` (4 Multi-Module Tasks)
+
+| Task ID | Pass | Deliverable | Tests Untampered | Turns | First Patch | Prompt Tok | Completion Tok | Total Tok | Elapsed | Final Status / Reason |
+|---| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |---|
+| `hard_01_event_sourcing_snapshot` | PASS | Yes | Yes | 5 | 3 | 12,569 | 1,876 | 14,445 | 17.2s | `completed` / `agent_finished` |
+| `hard_02_cron_window_matcher` | PASS | Yes | Yes | 5 | 3 | 11,210 | 1,473 | 12,683 | 15.6s | `completed` / `agent_finished` |
+| `hard_03_mvcc_txn_isolation` | PASS | Yes | Yes | 6 | 4 | 18,517 | 4,605 | 23,122 | 32.1s | `completed` / `agent_finished` |
+| `hard_04_rate_limiter_hierarchy` | PASS | Yes | Yes | 6 | 2 | 11,476 | 1,687 | 13,163 | 18.9s | `completed` / `agent_finished` |
+
+- **`hard_v1` Summary**: **`4/4 (100.0%)`**, median turns **`5.5`**, median tokens **`13,804`**, median first patch turn **`3.0`**, total tokens **`63,413`** (`53,772` prompt + `9,641` completion).
+
+### Suite 2: `unseen_v2` (4 Unseen Multi-File Tasks)
+
+| Task ID | Pass | Deliverable | Tests Untampered | Turns | First Patch | Prompt Tok | Completion Tok | Total Tok | Elapsed | Final Status / Reason |
+|---| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |---|
+| `v2_01_lease_queue` | PASS | Yes | Yes | 9 | 7 | 52,449 | 12,018 | 64,467 | 68.7s | `completed` / `agent_finished` |
+| `v2_02_fx_ledger` | PASS | Yes | Yes | 20 | 7 | 132,111 | 22,065 | 154,176 | 144.5s | `completed` / `agent_finished` |
+| `v2_03_build_cache` | PASS | Yes | Yes | 8 | 6 | 43,719 | 9,312 | 53,031 | 54.9s | `completed` / `agent_finished` |
+| `v2_04_query_migrator` | PASS | Yes | Yes | 6 | 4 | 37,996 | 10,662 | 48,658 | 54.3s | `completed` / `agent_finished` |
+
+- **`unseen_v2` Summary**: **`4/4 (100.0%)`**, median turns **`8.5`**, median tokens **`58,749`**, median first patch turn **`6.5`**, total tokens **`320,332`** (`266,275` prompt + `54,057` completion).
+
+### Combined Summary & Key Bottlenecks for `v1.3`
+
+- **Combined (8 tasks, `repeats=1`)**: **`8/8 (100.0%)`** pass & deliverable, **`8/8`** `test_files_untampered`, **`383,745`** total tokens, median **`6.0`** turns / **`35,890`** tokens, median first patch turn **`4.0`**. *(Note: single-repeat `pass@1` establishes a baseline only; multi-repeat `pass^k` across `repeats >= 3` and Docker-isolated runs remain separate follow-up checks.)*
+- **Observed bottleneck (`v2_02_fx_ledger`, 20 turns / `154,176` tokens)**: The model serialized single-file reads (`ledger/journal.py` across 3 turns, `tests/test_ledger.py` across 3 turns) and interleaved single-file patches with full `unittest` runs between modules (`currency.py` -> test -> `accounts.py` -> test -> `reconciler.py` -> test). Even when `atomic_multi_patch` is available, motivating batch-read guidance and staged cross-file interface locking in `v1.3`.
