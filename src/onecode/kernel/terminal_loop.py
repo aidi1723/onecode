@@ -1026,6 +1026,25 @@ def _next_timeout_read_capacity(current_cap: int, source_full_cost: int) -> int:
             return step
     return max(0, effective // 2)
 
+def _maybe_recover_adaptive_read_budget(session: TerminalSession, had_timeout_downgrade: bool) -> None:
+    """Step a timeout-ratcheted read budget back up after 2 consecutive clean turns."""
+    if had_timeout_downgrade:
+        setattr(session, "_clean_turns_since_timeout", 0)
+        return
+    current_cap = getattr(session, "_adaptive_read_budget_chars", None)
+    if not isinstance(current_cap, int):
+        return
+    clean = int(getattr(session, "_clean_turns_since_timeout", 0)) + 1
+    if clean < 2:
+        setattr(session, "_clean_turns_since_timeout", clean)
+        return
+    setattr(session, "_clean_turns_since_timeout", 0)
+    if current_cap < 20000:
+        setattr(session, "_adaptive_read_budget_chars", 20000)
+    else:
+        delattr(session, "_adaptive_read_budget_chars")
+
+
 def _effective_read_budget_chars(provider: Any, session: TerminalSession | None = None) -> int:
     raw = os.environ.get("ONECODE_READ_BUDGET_CHARS", "").strip()
     base = 15500
@@ -1148,7 +1167,10 @@ def _complete_planned_turn(provider: Any, session: TerminalSession) -> tuple[str
                     persisted_cap = max(_ADAPTIVE_READ_BUDGET_FLOOR, next_cap)
                     if persisted_cap < initial_cap:
                         setattr(session, '_adaptive_read_budget_chars', persisted_cap)
+                _maybe_recover_adaptive_read_budget(session, had_timeout_downgrade=True)
                 break
+        if text is not None and not timeout_downgrades:
+            _maybe_recover_adaptive_read_budget(session, had_timeout_downgrade=False)
     # Legacy controlled adapters cannot prepare whole bodies. Preserve their
     # bounded fallback using the same immutable snapshot, never a fresh render.
     if planned.prepared_request is None:

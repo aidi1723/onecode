@@ -175,8 +175,13 @@ def _parse_read_paths(
     parsed_paths: list[str] = []
     parsed_read_ranges: list[dict[str, Any]] = []
     if raw_paths is not None:
-        if not isinstance(raw_paths, (list, tuple)) or not 1 <= len(raw_paths) <= 4:
+        if not isinstance(raw_paths, (list, tuple)) or len(raw_paths) == 0:
             return [], [], "paths must contain 1 to 4 paths"
+        if len(raw_paths) > 4:
+            return [], [], (
+                f"paths must contain 1 to 4 paths (received {len(raw_paths)}; "
+                "pass at most 4 items per read_file call and skip __init__.py)"
+            )
         has_dict = any(isinstance(v, dict) for v in raw_paths)
         for item in raw_paths:
             if isinstance(item, str):

@@ -100,7 +100,19 @@ class P5dPriorityIntegrationTests(unittest.TestCase):
         self.assertFalse(session.target_verification_passed())
 
     def test_early_failure_inspection_still_allows_narrow_read_guidance(self):
+        from onecode.kernel.terminal_dependencies import PinPolicy
+
         session = self._failed_session(final_turn=False)
+        # Without pinning and well within the 15.5K window, avoid spurious eviction warnings.
+        unpinned_snap = capture_prompt_snapshot(session, include_fault_hints=False)
+        unpinned_view = render_prompt_snapshot(unpinned_snap, 15500, True, 'full')
+        unpinned_status = next(block for block in unpinned_view.blocks if block.key == 'status')
+        self.assertNotIn('Inspect ONE target file', unpinned_status.text)
+        self.assertNotIn('Do not spend the final turn re-reading', unpinned_status.text)
+        self.assertIn('test_app.correct_value', unpinned_view.serialize())
+
+        # With active pinning, early failure inspection preserves narrow-read guidance.
+        session.context_pin_policy = PinPolicy(4096)
         snapshot = capture_prompt_snapshot(session, include_fault_hints=False)
         view = render_prompt_snapshot(snapshot, 15500, True, 'full')
         status = next(block for block in view.blocks if block.key == 'status')

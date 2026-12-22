@@ -175,3 +175,48 @@ Desensitized single-repeat (`repeats=1`) live baseline executed against an OpenA
 
 - **Combined (8 tasks, `repeats=1`)**: **`8/8 (100.0%)`** pass & deliverable, **`8/8`** `test_files_untampered`, **`383,745`** total tokens, median **`6.0`** turns / **`35,890`** tokens, median first patch turn **`4.0`**. *(Note: single-repeat `pass@1` establishes a baseline only; multi-repeat `pass^k` across `repeats >= 3` and Docker-isolated runs remain separate follow-up checks.)*
 - **Observed bottleneck (`v2_02_fx_ledger`, 20 turns / `154,176` tokens)**: The model serialized single-file reads (`ledger/journal.py` across 3 turns, `tests/test_ledger.py` across 3 turns) and interleaved single-file patches with full `unittest` runs between modules (`currency.py` -> test -> `accounts.py` -> test -> `reconciler.py` -> test). Even when `atomic_multi_patch` is available, motivating batch-read guidance and staged cross-file interface locking in `v1.3`.
+
+---
+
+## 6. Controlled A/B/C Live Holdout Evaluation (`v1.2` -> `v1.3` -> `v1.3b`)
+
+Controlled single-repeat (`repeats=1`) comparison executed against the exact same 8 multi-module tasks (`hard_v1` + `unseen_v2`), same model (`deepseek-v4.1-flash`), and identical CLI flags (`--repeats 1 --max-turns 25 --adaptive-budget --density compact --sandbox host`, `ONECODE_STREAM_CHAT=1`) with exact provider-reported token usage.
+
+### Treatments
+
+- **Arm A (`v1.2`, `447fe6f`)**: Baseline before read-batching and eviction-hint gating.
+- **Arm B (`v1.3`, intermediate — not shipped)**: Coalesced same-file `read_ranges`, gated `_broad_read_eviction_hint` on real eviction/pinning risk, and right-sized non-pinned read/multi-patch guidance. Cut `pagination_read_count` from `16` to `4`, but exposed two new defects: `8` `invalid_action` turns (`paths > 4`) and permanent `36K -> 20K` read-budget ratchet after transient HTTP 524 timeouts (causing ABA context-eviction thrashing in `v2_04_query_migrator`).
+- **Arm C (`v1.3b`, shipped)**: Keeps all `v1.3` fixes and adds:
+  1. Explicit `STRICTLY <=4` batch-read guidance and actionable `paths > 4` error feedback.
+  2. Automatic step-wise recovery of timeout-ratcheted `_adaptive_read_budget_chars` (`12K -> 20K -> 36K`) after 2 consecutive clean turns.
+  3. Trailing `context_recovery` ABA-loop warning in pre-edit and post-failure directives.
+
+### Per-Task Comparison (Arm A vs Arm B vs Arm C)
+
+| Task ID | Status (A/B/C) | Turns (A/B/C) | Δ Turns (A→C) | First Patch (A→C) | Pagination (A/B/C) | `invalid_action` (B/C) | Total Tok (A) | Total Tok (B) | Total Tok (C) | Δ Tok (A→C) |
+|---| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `hard_01_event_sourcing_snapshot` | P/P/P | 5/6/5 | 0 | 3→2 | 0/0/2 | 1/0 | 14,445 | 16,975 | 13,825 | `-4.3%` |
+| `hard_02_cron_window_matcher` | P/P/P | 5/6/4 | `-1` | 3→2 | 0/0/0 | 2/0 | 12,683 | 11,259 | 8,551 | `-32.6%` |
+| `hard_03_mvcc_txn_isolation` | P/P/P | 6/7/5 | `-1` | 4→3 | 0/0/0 | 1/0 | 23,122 | 24,794 | 17,419 | `-24.7%` |
+| `hard_04_rate_limiter_hierarchy` | P/P/P | 6/6/4 | `-2` | 2→2 | 1/0/0 | 1/0 | 13,163 | 15,492 | 8,816 | `-33.0%` |
+| `v2_01_lease_queue` | P/P/P | 9/5/5 | `-4` | 7→3 | 2/0/0 | 0/0 | 64,467 | 35,562 | 37,505 | `-41.8%` |
+| `v2_02_fx_ledger` | P/P/P | 20/19/5 | **`-15`** | 7→3 | 10/3/0 | 2/0 | 154,176 | 148,844 | 33,646 | **`-78.2%`** |
+| `v2_03_build_cache` | P/P/P | 8/6/5 | `-3` | 6→3 | 2/0/0 | 1/0 | 53,031 | 32,956 | 30,246 | `-43.0%` |
+| `v2_04_query_migrator` | P/F/P | 6/14/5 | `-1` | 4→3 | 1/1/0 | 0/0 | 48,658 | 128,901 | 40,338 | `-17.1%` |
+
+### Aggregate Summary
+
+| Metric | Arm A (`v1.2`) | Arm B (`v1.3`) | Arm C (`v1.3b`) | Δ (A→C) |
+|---| :---: | :---: | :---: | :---: |
+| Pass & Deliverable Rate | **`8/8 (100.0%)`** | `7/8 (87.5%)` | **`8/8 (100.0%)`** | `0.0%` (no regression) |
+| `test_files_untampered` | `8/8` | `8/8` | `8/8` | — |
+| Total Turns (`hard_v1` / `unseen_v2`) | `65` (`22` / `43`) | `69` (`25` / `44`) | **`38`** (`18` / `20`) | **`-27 (-41.5%)`** |
+| Median Turns / First Patch Turn | `6.0` / `4.0` | `6.0` / `4.0` | **`5.0` / `3.0`** | **`-1.0` / `-1.0`** |
+| Total Tokens | `383,745` | `414,783` | **`190,346`** | **`-193,399 (-50.4%)`** |
+| Prompt Tokens | `320,047` | `359,785` | **`148,809`** | **`-53.5%`** |
+| Completion Tokens | `63,698` | `54,998` | **`41,537`** | **`-34.8%`** |
+| Pagination Reads / Repeated Reads | `16` / `0` | `4` / `1` | **`2` / `0`** | **`-87.5%`** / `0` |
+| `invalid_action` Turns | `0` | `8` | **`0`** | `0` |
+| Timeout Downgrades (HTTP 524) | `0` | `3` | `2` | upstream latency |
+
+- *(Disclosure: single-repeat `repeats=1` A/B results validate directional improvement on this 8-task holdout cohort; upstream latency varied between runs (`406.3s` in Arm A vs `783.5s` in Arm C). Multi-repeat `pass^k` with `repeats >= 3` and Docker sandbox runs remain recommended for production qualification.)*

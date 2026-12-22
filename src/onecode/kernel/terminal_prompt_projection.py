@@ -348,6 +348,25 @@ def _broad_read_eviction_hint(steps: Sequence[Any]) -> str:
         )
     return ""
 
+_ABA_RECOVERY_LOOP_WARNING = (
+    " Repeated context-recovery reads are evicting each other in a loop and will exhaust read budget. "
+    "Stop re-reading whole files: apply a targeted 'patch' now, or read ONLY ONE narrow <=32-line slice of a single file."
+)
+
+
+def _trailing_context_recovery_count(steps: Sequence[Any], stop_at: Any = None) -> int:
+    streak = 0
+    for step in reversed(steps):
+        if step is stop_at or getattr(step.action, "action_type", None) != "read_file":
+            break
+        events = getattr(step.observation, "read_events", ()) or ()
+        if any(ev.get("kind") == "context_recovery" for ev in events):
+            streak += 1
+        else:
+            break
+    return streak
+
+
 def _post_failure_convergence_hint(steps: Sequence[Any], failure: Any, max_turns: int | None) -> str:
     trailing_reads = 0
     for step in reversed(steps):
@@ -358,13 +377,15 @@ def _post_failure_convergence_hint(steps: Sequence[Any], failure: Any, max_turns
     if remaining_turns is not None and remaining_turns <= 1:
         return (" Do not spend the final turn re-reading files: apply your targeted 'patch' now "
                 "or report remaining failures honestly with 'finish'.")
+    recovery_streak = _trailing_context_recovery_count(steps, stop_at=failure)
+    aba_hint = _ABA_RECOVERY_LOOP_WARNING if recovery_streak >= 2 else ""
     if trailing_reads >= 2 and remaining_turns is not None and remaining_turns <= 3:
         return (f" You have spent {trailing_reads} consecutive turns reading without patching, "
                 f"and only {remaining_turns} turns remain. Stop re-reading files already in view: "
-                "apply a targeted 'patch' now and reserve at least 1 turn to re-run verification.")
+                f"apply a targeted 'patch' now and reserve at least 1 turn to re-run verification.{aba_hint}")
     if trailing_reads >= 2:
         return (f" You have spent {trailing_reads} consecutive turns reading since the failure without patching. "
-                "Stop re-reading files already in view and apply a targeted 'patch' next.")
+                f"Stop re-reading files already in view and apply a targeted 'patch' next.{aba_hint}")
     if remaining_turns is not None and remaining_turns <= 3:
         return (f" Only {remaining_turns} turns remain: apply a targeted 'patch' immediately "
                 "and reserve at least 1 turn to re-run verification.")
@@ -383,6 +404,7 @@ def _status_directive_post_edit(
     target_declared: bool = True,
     finish_runs_verifiers: bool = False,
     execution_scope: Any = "full_terminal",
+    broad_read_eviction_risk: bool = True,
 ) -> str:
     """Compute Status Directive after implementation edits have landed."""
     steps_after = steps[last_mod_idx + 1 :] if last_mod_idx >= 0 else []
@@ -406,7 +428,7 @@ def _status_directive_post_edit(
         convergence_hint = _post_failure_convergence_hint(steps, failure, max_turns)
         # A repair/closure directive owns the next action. Read-first advice is
         # useful during inspection but contradicts an immediate patch/finish.
-        broad_hint = "" if convergence_hint else _broad_read_eviction_hint(steps)
+        broad_hint = "" if (convergence_hint or not broad_read_eviction_risk) else _broad_read_eviction_hint(steps)
         return (
             f"Status Directive: {final_note}{detail}Latest verification command failed or an operation remains unresolved. "
             "Inspect the failure output, adjust the implementation with 'patch' for targeted fixes. "
@@ -636,6 +658,7 @@ def _status_directive_pre_edit(
     pending_targets: Sequence[str],
     delivered_lines_by_version: Mapping[tuple[str, str], set[int]] | None = None,
     max_turns: int | None = None,
+    broad_read_eviction_risk: bool = True,
 ) -> str:
     """Advise from delivered reads since mutation, independently of exploration gates."""
     def delivered_read(s: Any) -> bool:
@@ -686,6 +709,7 @@ def _status_directive_pre_edit(
         if pending_targets
         else ""
     )
+    aba_hint = _ABA_RECOVERY_LOOP_WARNING if (reads_without_edit >= 2 and _trailing_context_recovery_count(steps) >= 2) else ""
     if reads_without_edit >= 3:
         focus_target = pending_targets[0] if pending_targets else ""
         focus_note = (
@@ -702,14 +726,14 @@ def _status_directive_pre_edit(
         return (
             f"Status Directive: ACTION REQUIRED — {reads_without_edit} successful read/recovery turns "
             f"since the last source mutation. {evidence_note}"
-            f"{focus_note} Stop scanning unrelated files.{urgency}{target_note}"
+            f"{focus_note} Stop scanning unrelated files.{urgency}{aba_hint}{target_note}"
         )
-    broad_hint = _broad_read_eviction_hint(steps)
+    broad_hint = _broad_read_eviction_hint(steps) if broad_read_eviction_risk else ""
     return (
         "Status Directive: "
         + ("Test-contract evidence is available. " if has_contract else "Initial inspection is underway. ")
         + "Check any remaining relevant constraints and current implementation lines, then apply a targeted 'patch'. "
-        + f"Avoid redundant inspection.{broad_hint}{target_note}"
+        + f"Avoid redundant inspection.{aba_hint}{broad_hint}{target_note}"
     )
 
 def _completion_horizon_facts(
@@ -876,6 +900,7 @@ def _status_directive(
     finish_runs_verifiers: bool = False,
     execution_scope: Any = "full_terminal",
     restoration_view: RestorationView | None = None,
+    broad_read_eviction_risk: bool = True,
 ) -> str:
     horizon = _completion_horizon_directive(steps, max_turns=max_turns,
         verification_current=verification_current, target_declared=target_declared,
@@ -986,11 +1011,13 @@ def _status_directive(
             verification_current=verification_current,
             target_declared=target_declared,
             finish_runs_verifiers=finish_runs_verifiers,
+            broad_read_eviction_risk=broad_read_eviction_risk,
         )
     return _status_directive_pre_edit(
         steps, workspace, pending_targets=pending_targets,
         delivered_lines_by_version=delivered_lines_by_version,
         max_turns=max_turns,
+        broad_read_eviction_risk=broad_read_eviction_risk,
     )
 
 def _last_applied_write(session: Any) -> Any | None:

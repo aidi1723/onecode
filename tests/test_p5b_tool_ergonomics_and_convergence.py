@@ -243,8 +243,76 @@ class P5bToolErgonomicsTests(unittest.TestCase):
         self.assertIn('Do not spend the final turn re-reading files', d_final)
 
         prompt = session.render_turn_prompt(include_fault_hints=False)
-        self.assertIn('{"path":"b.py","start_line":1,"end_line":32}', prompt)
+        self.assertIn('{"path":"c.py","start_line":1,"end_line":120}', prompt)
         self.assertIn('<=12', prompt)
+        session.context_pin_policy = PinPolicy(4096)
+        pinned_prompt = session.render_turn_prompt(include_fault_hints=False)
+        self.assertIn('{"path":"b.py","start_line":1,"end_line":32}', pinned_prompt)
+
+    def test_batch_read_coalesces_adjacent_and_preserves_disjoint_same_file_ranges(self):
+        session = TerminalSession(self.root, 'Inspect multi-range file', max_turns=15, auto_approved_for_eval=True)
+        # Adjacent ranges coalesce cleanly into one contiguous 1-120 view
+        adj = TerminalAction.from_dict({
+            'action_type': 'read_file',
+            'paths': [
+                {'path': 'long.py', 'start_line': 1, 'end_line': 40},
+                {'path': 'long.py', 'start_line': 41, 'end_line': 80},
+                {'path': 'long.py', 'start_line': 81, 'end_line': 120},
+            ],
+        })
+        obs_adj = session.execute_action(adj)
+        self.assertEqual(obs_adj.status, 'ok', obs_adj.stderr)
+        self.assertIn('## long.py (lines 1-120 of 120)', obs_adj.output)
+        for num in (1, 41, 81, 120):
+            self.assertIn(f'LONG_{num} = {num}', obs_adj.output)
+        self.assertEqual(len(obs_adj.read_events), 1)
+        self.assertEqual((obs_adj.read_events[0]['start_line'], obs_adj.read_events[0]['end_line']), (1, 120))
+
+        # Overlapping + ./ normalized same-file ranges coalesce cleanly
+        session_ov = TerminalSession(self.root, 'Overlap test', max_turns=15, auto_approved_for_eval=True)
+        ov = TerminalAction.from_dict({
+            'action_type': 'read_file',
+            'paths': [
+                {'path': 'long.py', 'start_line': 1, 'end_line': 50},
+                {'path': './long.py', 'start_line': 40, 'end_line': 90},
+            ],
+        })
+        obs_ov = session_ov.execute_action(ov)
+        self.assertEqual(obs_ov.status, 'ok', obs_ov.stderr)
+        self.assertIn('## long.py (lines 1-90 of 120)', obs_ov.output)
+        self.assertEqual(len(obs_ov.read_events), 1)
+        self.assertEqual((obs_ov.read_events[0]['start_line'], obs_ov.read_events[0]['end_line']), (1, 90))
+
+        # Disjoint same-file ranges preserve both spans via merged header
+        session_dis = TerminalSession(self.root, 'Disjoint test', max_turns=15, auto_approved_for_eval=True)
+        dis = TerminalAction.from_dict({
+            'action_type': 'read_file',
+            'paths': [
+                {'path': 'long.py', 'start_line': 1, 'end_line': 15},
+                {'path': 'long.py', 'start_line': 100, 'end_line': 115},
+            ],
+        })
+        obs_dis = session_dis.execute_action(dis)
+        self.assertEqual(obs_dis.status, 'ok', obs_dis.stderr)
+        self.assertIn('## long.py (merged lines 1-15, 100-115 of 120)', obs_dis.output)
+        self.assertIn('LONG_15 = 15', obs_dis.output)
+        self.assertIn('LONG_100 = 100', obs_dis.output)
+        self.assertNotIn('LONG_50 = 50', obs_dis.output)
+        src = capture_source_view(session_dis.steps)
+        self.assertEqual(len(src.files), 1)
+        self.assertEqual(len(src.files[0].lines), 31)
+
+        # PathGuard still blocks escaping paths alongside valid same-file ranges
+        escape = TerminalAction.from_dict({
+            'action_type': 'read_file',
+            'paths': [
+                {'path': 'long.py', 'start_line': 1, 'end_line': 20},
+                {'path': '../secret.py', 'start_line': 1, 'end_line': 5},
+            ],
+        })
+        obs_escape = session_dis.execute_action(escape)
+        self.assertEqual(obs_escape.status, 'blocked')
+        self.assertEqual(obs_escape.reason, 'sensitive_read_denied')
 
 
 if __name__ == '__main__':

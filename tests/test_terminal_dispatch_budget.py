@@ -447,6 +447,56 @@ class DispatchBudgetTests(unittest.TestCase):
         self.assertEqual(session._request_planning['read_capacity'], 6000)
         self.assertEqual(_effective_read_budget_chars(adapter, session), 12000)
 
+    def test_adaptive_read_budget_recovers_after_two_clean_turns(self):
+        import io
+        import urllib.error
+        from onecode.kernel import model_provider
+        from onecode.kernel.model_terminal import _TerminalProviderAdapter
+        from onecode.kernel.terminal_loop import (
+            _complete_planned_turn,
+            _effective_read_budget_chars,
+            _maybe_recover_adaptive_read_budget,
+        )
+
+        session = self._five_file_session()
+        adapter = _TerminalProviderAdapter(model_provider.OpenAIChatCompletionsProvider('offline-key'), 'chosen', 15.0)
+        ok_payload = {
+            'choices': [{'message': {'content': '{"action_type":"finish"}'}, 'finish_reason': 'stop'}],
+            'usage': {'total_tokens': 200},
+        }
+        calls = 0
+
+        def timeout_first_then_ok(req, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                raise urllib.error.HTTPError(req.full_url, 524, 'Origin Time-out', None, io.BytesIO(b''))
+            return io.BytesIO(json.dumps(ok_payload).encode())
+
+        with patch.dict('os.environ', {'ONECODE_STREAM_CHAT': '0'}), \
+                patch('onecode.kernel.terminal_loop._model_retry_backoff'), \
+                patch.object(model_provider._SAFE_OPENER, 'open', side_effect=timeout_first_then_ok):
+            _, _, err1 = _complete_planned_turn(adapter, session)
+            self.assertIsNone(err1)
+            self.assertEqual(_effective_read_budget_chars(adapter, session), 20000)
+            _, _, err2 = _complete_planned_turn(adapter, session)
+            self.assertIsNone(err2)
+            self.assertEqual(_effective_read_budget_chars(adapter, session), 20000)
+            _, _, err3 = _complete_planned_turn(adapter, session)
+            self.assertIsNone(err3)
+            self.assertEqual(_effective_read_budget_chars(adapter, session), 36000)
+
+        # Direct step-up check from 12000 -> 20000 -> 36000
+        setattr(session, '_adaptive_read_budget_chars', 12000)
+        _maybe_recover_adaptive_read_budget(session, had_timeout_downgrade=False)
+        self.assertEqual(_effective_read_budget_chars(adapter, session), 12000)
+        _maybe_recover_adaptive_read_budget(session, had_timeout_downgrade=False)
+        self.assertEqual(_effective_read_budget_chars(adapter, session), 20000)
+        _maybe_recover_adaptive_read_budget(session, had_timeout_downgrade=False)
+        self.assertEqual(_effective_read_budget_chars(adapter, session), 20000)
+        _maybe_recover_adaptive_read_budget(session, had_timeout_downgrade=False)
+        self.assertEqual(_effective_read_budget_chars(adapter, session), 36000)
+
 
 if __name__ == '__main__':
     unittest.main()

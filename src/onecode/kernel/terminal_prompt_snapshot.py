@@ -146,10 +146,16 @@ def _action_and_rule_blocks(session: Any, read_only: bool) -> list[ContextBlock]
     from onecode.kernel import terminal_loop as loop
 
     command = loop._prompt_command_example(session)
+    pin_enabled = session.context_pin_policy.pin_cap_bytes > 0
+    read_action_line = (
+        '2. Read File: {"action_type":"read_file","path":"...","start_line":1,"end_line":32,"explanation":"..."} (or "paths":["a.py",{"path":"b.py","start_line":1,"end_line":32}] <=4; prefer <=32 lines/file)'
+        if pin_enabled
+        else '2. Read File: {"action_type":"read_file","path":"...","explanation":"..."} (reads up to 300 lines by default; optional "start_line"/"end_line" for >250L files, or "paths":["a.py","b.py",{"path":"c.py","start_line":1,"end_line":120}] STRICTLY <=4 items — NEVER pass >4 paths; skip __init__.py)'
+    )
     action_lines = [
         "\nAvailable Actions (strict JSON with 'action_type'):",
         f'1. Command: {{"action_type":"command","command":{command},"explanation":"..."}}',
-        '2. Read File: {"action_type":"read_file","path":"...","start_line":1,"end_line":32,"explanation":"..."} (or "paths":["a.py",{"path":"b.py","start_line":1,"end_line":32}] <=4; prefer <=32 lines/file)',
+        read_action_line,
         *([] if read_only else [
             '3. Write File: {"action_type":"write_file","path":"...","content":"...","explanation":"..."}',
             '4. Patch: {"action_type":"patch","path":"...","search_block":"<exact>","replace_block":"<fixed>","explanation":"..."} (or "patches":[...] <=12)',
@@ -182,14 +188,25 @@ def _action_and_rule_blocks(session: Any, read_only: bool) -> list[ContextBlock]
         guidance = '\n'.join([
             'Working-Set Guidance:',
             "- Navigation: Use 'locate_symbol' for definitions/imports (Python AST includes callers).",
-            "- Window: Source view is stateless (~15.5K chars); prefer narrow 'read_file' ranges (<=32 lines) over repeated full-file reads, then submit 'finish' once findings are clear.",
+            (
+                "- Window: Source view is stateless (~15.5K chars); prefer narrow 'read_file' ranges (<=32 lines) over repeated full-file reads, then submit 'finish' once findings are clear."
+                if pin_enabled
+                else "- Window: Source view is stateless (~15.5K chars); batch related files <=250 lines in one 'paths' call, use targeted line ranges for large files (>250 lines), and submit 'finish' once findings are clear."
+            ),
         ])
-    else:
+    elif pin_enabled:
         guidance = '\n'.join([
             'Working-Set Guidance:',
             "- Navigation & Editing: Use 'locate_symbol' for definitions/imports (Python AST includes callers). Use 'write_file' only for new files; use targeted 'patch' on existing files.",
             "- Stateless Window (~15.5K chars): Broad multi-file or full-file re-reads evict earlier files. Run the declared verification command early to get exact failing test names and line anchors.",
             "- Narrow Reads & Finish: Read <=32-line slices on one target file at a time (<=32 lines qualifies for cross-turn retention when pinning is enabled); patch and verify incrementally rather than re-reading all files at once, then submit 'finish' promptly.",
+        ])
+    else:
+        guidance = '\n'.join([
+            'Working-Set Guidance:',
+            "- Navigation & Editing: Use 'locate_symbol' for definitions/imports (Python AST includes callers). Use 'write_file' only for new files; use targeted 'patch' on existing files.",
+            "- Stateless Window (~15.5K chars) & Batch Reads: For files <=250 lines, omit start_line/end_line and batch at most 4 files (STRICTLY <=4 items per 'paths' call; skip trivial __init__.py) instead of paginating in small chunks. If a file is clipped or evicted, read ONLY a narrow <=32-line slice of the missing lines instead of re-reading full files (<=32 lines also qualifies when pinning is enabled). Run the declared verification command early to get exact failing test names and line anchors.",
+            "- Atomic Multi-File Patch & Finish: Once root causes are clear across relevant files, apply all independent fixes in one atomic 'patches' call (<=12 hunks) rather than patching one file at a time, verify with the declared command, and submit 'finish' promptly.",
         ])
     result.append(ContextBlock('workflow_guidance', 3, guidance))
     return result
@@ -345,6 +362,10 @@ def capture_prompt_snapshot(session: Any, *, include_fault_hints: bool = True,
         add('fault_hint', 3, '\n'.join(hints))
     pending = loop._extract_pending_contract_targets(session, limit=4)
     restoration_view = _capture_restoration_view(session)
+    broad_read_eviction_risk = (
+        session.context_pin_policy.pin_cap_bytes > 0
+        or source.full_cost > projection._GLOBAL_READ_PROMPT_BUDGET
+    )
     directive = loop._status_directive(session.steps, session.workspace, max_turns=session.max_turns,
         command_modified_files=session.command_modified_files, last_command_mod_turn=session.last_command_mod_turn,
         initial_git_status=session._initial_git_status, sandbox_denied=session.sandbox_denied,
@@ -354,6 +375,7 @@ def capture_prompt_snapshot(session: Any, *, include_fault_hints: bool = True,
         target_declared=session.verifier_spec is not None or bool(session.verifier_specs),
         finish_runs_verifiers=bool(session.verifier_specs), execution_scope=session.execution_scope.value,
         restoration_view=restoration_view,
+        broad_read_eviction_risk=broad_read_eviction_risk,
         delivered_lines_by_version={(path, history['version']): set(history['lines']) for path, history in session.file_read_history.items()})
     add('status', 0, '\n' + directive if directive else '')
     add('spatial_advice', 3, loop._spatial_dynamics_directive(session))

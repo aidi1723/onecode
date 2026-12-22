@@ -208,11 +208,21 @@ class P5PromptEfficiencyTests(unittest.TestCase):
 
         self.assertIn('Working-Set Guidance:', full_prompt)
         self.assertIn('15.5K', full_prompt)
-        self.assertIn('<=32', full_prompt)
+        self.assertIn('<=250 lines', full_prompt)
+        self.assertIn('batch at most 4', full_prompt)
+        self.assertIn('STRICTLY <=4', full_prompt)
         self.assertIn('when pinning is enabled', full_prompt)
         self.assertIn('finish', full_prompt)
-        self.assertIn('"end_line":32', full_prompt)
         self.assertNotIn('"end_line":100', full_prompt)
+
+        pinned_session = TerminalSession(self.root, 'Fix app', verifier_spec=self.spec, max_turns=20)
+        pinned_session.context_pin_policy = PinPolicy(4096)
+        pinned_prompt = render_prompt_snapshot(
+            capture_prompt_snapshot(pinned_session, include_fault_hints=False), 15500, True, 'full'
+        ).serialize()
+        self.assertIn('"end_line":32', pinned_prompt)
+        self.assertIn('prefer <=32 lines/file', pinned_prompt)
+        self.assertIn('<=32', pinned_prompt)
 
         self.assertNotIn('Working-Set Guidance:', compact_prompt)
         for required in ('Anti-tamper', 'strictly immutable', 'action_type', 'finish'):

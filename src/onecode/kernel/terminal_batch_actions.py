@@ -3,13 +3,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import replace
+import hashlib
 from typing import Any
 
 from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.symbol_locator import is_any_test_path
 from onecode.kernel.terminal_prompt_projection import (
     _missing_read_path_hint,
-    _read_file_snapshot,
     _finalize_read_recoveries,
     _prepare_read_history,
     _classify_projected_recoveries,
@@ -42,25 +42,83 @@ def _resolve_obs_cls(obs_cls: type[Any] | None) -> type[Any]:
     return TerminalObservation
 
 
+def _coalesce_line_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Merge overlapping or adjacent inclusive 1-based line intervals."""
+    if not intervals:
+        return []
+    ordered = sorted(intervals)
+    merged: list[tuple[int, int]] = [ordered[0]]
+    for start, end in ordered[1:]:
+        prev_start, prev_end = merged[-1]
+        if start <= prev_end + 1:
+            merged[-1] = (prev_start, max(prev_end, end))
+        else:
+            merged.append((start, end))
+    return merged
+
+
+def _read_coalesced_file_ranges(
+    target: Any,
+    rel_p: str,
+    bounds: list[tuple[int | None, int | None]],
+) -> tuple[set[int], str, str, str | None, int]:
+    """Read a file once and render a coalesced excerpt for one or more requested bounds."""
+    raw = target.read_bytes()
+    version = hashlib.sha256(raw).hexdigest()
+    lines = raw.decode("utf-8").splitlines()
+    total = len(lines)
+    if total == 0:
+        return set(), "", version, "empty_file", 0
+    valid: list[tuple[int, int]] = []
+    for start_line, raw_end in bounds:
+        start = max(1, start_line or 1)
+        eff_end = raw_end if raw_end is not None else (start + 300)
+        end = min(total, eff_end)
+        if start <= end:
+            valid.append((start, end))
+    if not valid:
+        return set(), "", version, "range_out_of_bounds", total
+    spans = _coalesce_line_intervals(valid)
+    requested: set[int] = set()
+    selected: list[str] = []
+    for s, e in spans:
+        requested.update(range(s, e + 1))
+        selected.extend(f"{num:4d} | {lines[num - 1]}" for num in range(s, e + 1))
+    if len(spans) == 1:
+        s, e = spans[0]
+        header = f"## {rel_p} (lines {s}-{e} of {total})"
+    else:
+        range_str = ", ".join(f"{s}-{e}" for s, e in spans)
+        header = f"## {rel_p} (merged lines {range_str} of {total})"
+    excerpt = header + "\n" + "\n".join(selected)
+    return requested, excerpt, version, None, total
+
+
 def _collect_batch_read_items(action: Any) -> list[tuple[str, int | None, int | None]]:
     """Collect up to 4 deduplicated batch read items with optional per-file line bounds."""
     default_start = getattr(action, "start_line", None)
     default_end = getattr(action, "end_line", None)
     raw_ranges = getattr(action, "read_ranges", ()) or ()
     items: list[tuple[str, int | None, int | None]] = []
-    seen: set[str] = set()
     if raw_ranges:
+        seen_ranges: set[tuple[str, int | None, int | None]] = set()
         for entry in raw_ranges:
             norm = str(entry.get("path") or "").strip()
-            if not norm or norm in seen:
+            if not norm:
                 continue
-            seen.add(norm)
             s = entry.get("start_line")
             e = entry.get("end_line")
-            items.append((norm, s if s is not None else default_start, e if e is not None else default_end))
+            s_eff = s if s is not None else default_start
+            e_eff = e if e is not None else default_end
+            key = (norm, s_eff, e_eff)
+            if key in seen_ranges:
+                continue
+            seen_ranges.add(key)
+            items.append((norm, s_eff, e_eff))
             if len(items) >= 4:
                 break
         return items
+    seen: set[str] = set()
     for raw in getattr(action, "paths", ()) or ():
         norm = str(raw or "").strip()
         if norm and norm not in seen:
@@ -71,6 +129,39 @@ def _collect_batch_read_items(action: Any) -> list[tuple[str, int | None, int | 
     return items
 
 
+def _group_batch_read_targets(
+    workspace: Any,
+    resolved_targets: list[tuple[str, Any, int | None, int | None]],
+) -> tuple[list[str], dict[str, tuple[Any, list[tuple[int | None, int | None]]]], list[str], list[dict[str, Any]]]:
+    """Group existing batch targets by canonical workspace-relative path."""
+    ordered_paths: list[str] = []
+    grouped: dict[str, tuple[Any, list[tuple[int | None, int | None]]]] = {}
+    notes: list[str] = []
+    failure_events: list[dict[str, Any]] = []
+    seen_missing: set[str] = set()
+    ws_resolved = workspace.resolve()
+    for rel_p, target, start_line, raw_end in resolved_targets:
+        if not target.is_file():
+            if rel_p not in seen_missing:
+                seen_missing.add(rel_p)
+                hint = _missing_read_path_hint(workspace, rel_p)
+                notes.append(hint or f"File '{rel_p}' does not exist.")
+                failure_events.append({"path": rel_p, "kind": "failure", "delivered": False})
+            continue
+        try:
+            canon = target.resolve().relative_to(ws_resolved).as_posix()
+        except (OSError, ValueError) as ex:
+            notes.append(f"Error reading '{rel_p}': {ex}")
+            failure_events.append({"path": rel_p, "kind": "failure", "delivered": False})
+            continue
+        if canon not in grouped:
+            ordered_paths.append(canon)
+            grouped[canon] = (target, [(start_line, raw_end)])
+        else:
+            grouped[canon][1].append((start_line, raw_end))
+    return ordered_paths, grouped, notes, failure_events
+
+
 def execute_batch_read_observation(
     session: Any,
     action: Any,
@@ -78,7 +169,7 @@ def execute_batch_read_observation(
     obs_cls: type[Any] | None = None,
     check_read_gate: Callable[..., Any] | None = None,
 ) -> Any:
-    """Read up to 4 deduplicated workspace files in one batch turn with PathGuard validation."""
+    """Read up to 4 deduplicated workspace files/ranges in one batch turn with PathGuard validation."""
     obs_factory = _resolve_obs_cls(obs_cls)
     batch_items = _collect_batch_read_items(action)
     if not batch_items:
@@ -97,30 +188,17 @@ def execute_batch_read_observation(
             )
         resolved_targets.append((rel_p, target, item_start, item_end))
 
+    ordered_paths, grouped, notes, failure_events = _group_batch_read_targets(session.workspace, resolved_targets)
     reads: list[tuple[dict[str, Any], str]] = []
-    notes: list[str] = []
-    failure_events: list[dict[str, Any]] = []
-    canonical_paths: set[str] = set()
-    for rel_p, target, start_line, raw_end in resolved_targets:
-        if not target.is_file():
-            hint = _missing_read_path_hint(session.workspace, rel_p)
-            notes.append(hint or f"File '{rel_p}' does not exist.")
-            failure_events.append({"path": rel_p, "kind": "failure", "delivered": False})
-            continue
-        eff_end = raw_end if raw_end is not None else ((start_line or 1) + 300)
+    for rel_p in ordered_paths:
+        target, bounds = grouped[rel_p]
         try:
-            rel_p = target.resolve().relative_to(session.workspace.resolve()).as_posix()
-            start, end, total_lines, excerpt, version = _read_file_snapshot(target, rel_p, start_line, eff_end)
-            if rel_p in canonical_paths:
-                continue
-            canonical_paths.add(rel_p)
-            if total_lines == 0 or start > end:
-                item_reason = "empty_file" if total_lines == 0 else "range_out_of_bounds"
+            requested, excerpt, version, item_reason, total_lines = _read_coalesced_file_ranges(target, rel_p, bounds)
+            if item_reason is not None:
                 notes.append(f"'{rel_p}': {item_reason}; file has {total_lines} lines.")
                 failure_events.append({"path": rel_p, "kind": "failure", "reason": item_reason,
                                        "new_line_count": 0, "delivered": False})
                 continue
-            requested = set(range(start, end + 1))
             read = _prepare_read_history(session, target, requested, version)
             rel_p = read["path"]
         except (OSError, UnicodeError, ValueError) as ex:
