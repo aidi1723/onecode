@@ -66,10 +66,14 @@ class ArchitectureDagTests(unittest.TestCase):
         model_mods = (
             "model_config",
             "model_shared",
+            "model_types",
+            "model_plan_parser",
             "model_provider",
             "model_runtime_context",
             "model_guidance",
             "model_planning",
+            "model_repair_helpers",
+            "model_repair_grading",
             "model_repair",
             "model_terminal",
             "model_loop",
@@ -80,6 +84,7 @@ class ArchitectureDagTests(unittest.TestCase):
     def test_terminal_loop_hierarchy_is_acyclic_dag(self) -> None:
         terminal_mods = (
             "terminal_tamper_guard",
+            "terminal_read_projection",
             "terminal_prompt_projection",
             "terminal_static_contracts",
             "terminal_types",
@@ -90,10 +95,14 @@ class ArchitectureDagTests(unittest.TestCase):
         edges = _extract_kernel_edges(terminal_mods)
         self.assertIsNone(_find_cycle(edges), f"Cycle in terminal_* DAG: {edges}")
 
-    def test_terminal_loop_stays_decomposed(self) -> None:
-        path = Path("src/onecode/kernel/terminal_loop.py")
-        line_count = len(path.read_text(encoding="utf-8").splitlines())
-        self.assertLess(line_count, 1800, f"terminal_loop.py grew to {line_count} lines")
+    def test_core_kernel_modules_stay_bounded(self) -> None:
+        kernel_dir = Path("src/onecode/kernel")
+        oversized = [
+            f"{path.name}={len(path.read_text(encoding='utf-8').splitlines())}"
+            for path in sorted(kernel_dir.glob("*.py"))
+            if len(path.read_text(encoding="utf-8").splitlines()) >= 1800
+        ]
+        self.assertEqual(oversized, [], f"Kernel modules exceeded 1800-line bound: {oversized}")
 
     def test_governance_types_exports_neutral_typed_dicts(self) -> None:
         for name in ("TurnBudgetEstimate", "WorkloadEnvelope", "KineticSamplingParams"):

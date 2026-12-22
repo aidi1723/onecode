@@ -216,7 +216,11 @@ graph TB
     subgraph "Core Kernel (src/onecode/kernel/)"
         Policy[core_state_policy.py<br/>execution_state_policy.py]
         Runner[runner.py<br/>Orchestrator]
-        Model[model_loop.py<br/>LLM Integration]
+        ModelTypes[model_types.py<br/>model_plan_parser.py]
+        Model[model_provider.py<br/>model_loop.py]
+        Repair[model_repair_helpers.py<br/>model_repair_grading.py<br/>model_repair.py]
+        TermTypes[terminal_types.py<br/>terminal_evidence.py<br/>terminal_actions.py]
+        TermProj[terminal_read_projection.py<br/>terminal_prompt_projection.py]
         Term[terminal_loop.py<br/>Terminal Loop]
         Sched[terminal_scheduling.py<br/>Adaptive Budgets]
         Guard[path_guard.py<br/>Security]
@@ -235,6 +239,11 @@ graph TB
     Runner --> Model
     Runner --> Term
 
+    ModelTypes --> Model
+    Model --> Repair
+    Repair --> Model
+    TermTypes --> Term
+    TermProj --> Term
     Term --> Sched
     Term --> Exec
     Model --> Exec
@@ -245,6 +254,11 @@ graph TB
     style Guard fill:#ffe1e1
     style Check fill:#e1ffe1
 ```
+
+Both kernel rings are enforced as strictly acyclic DAGs by `tests/meta/test_architecture_dag.py`:
+- **`model_*` DAG**: `model_config` / `model_shared` → `model_types` → `model_plan_parser` → `model_provider` → `model_runtime_context` / `model_guidance` / `model_planning` → `model_repair_helpers` → `model_repair_grading` → `model_repair` → `model_terminal` → `model_loop`
+- **`terminal_*` DAG**: `terminal_tamper_guard` / `terminal_read_projection` → `terminal_prompt_projection` / `terminal_static_contracts` / `terminal_types` → `terminal_evidence` → `terminal_actions` → `terminal_loop`
+- Every kernel module under `src/onecode/kernel/` is kept bounded below 1,800 lines.
 
 ## Additional Resources
 

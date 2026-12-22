@@ -1,0 +1,496 @@
+"""Model response text extraction, plan normalization, validation, and prompt helpers."""
+from __future__ import annotations
+
+import ast
+import json
+
+from onecode.kernel.model_types import (
+    MODEL_PLAN_SCHEMA,
+    MODEL_TOOL_CONTRACTS,
+    ModelExecutionStep,
+    ModelOutputIncomplete,
+    ModelOutputMissingContent,
+    ModelOutputTruncated,
+    ModelPlan,
+    ModelPlanAsset,
+    ModelPlanPatch,
+    ModelToolCall,
+    SUPPORTED_MODEL_TOOLS,
+)
+from onecode.kernel.preset_tests import (
+    is_preset_test_path,
+    new_test_asset_allowed,
+)
+from pathlib import Path
+from typing import Any
+
+
+def validate_model_plan(
+    data: dict[str, Any],
+    known_modules: set[str] | None = None,
+    existing_preset_tests: set[str] | None = None,
+) -> ModelPlan:
+    task = data.get("task")
+    if not isinstance(task, str) or task == "":
+        raise ValueError("task must be a non-empty string")
+    assets = data.get("assets", [])
+    patches = data.get("patches", [])
+    execution_plan = data.get("execution_plan")
+    no_action = data.get("no_action")
+    if not isinstance(assets, list):
+        raise ValueError("assets must be a list")
+    if not isinstance(patches, list):
+        raise ValueError("patches must be a list")
+    execution_steps = validate_execution_plan(execution_plan) if execution_plan is not None else []
+    if no_action is not None and (assets or patches or execution_steps):
+        raise ValueError("no_action cannot be combined with actions")
+    no_action_reason = validate_no_action(no_action) if no_action is not None else None
+    if not assets and not patches and not execution_steps and no_action_reason is None:
+        raise ValueError("plan must include at least one asset, patch, or execution step")
+
+    plan_assets: list[ModelPlanAsset] = []
+    seen_paths: set[str] = set()
+    for index, asset in enumerate(assets, start=1):
+        if not isinstance(asset, dict):
+            raise ValueError(f"asset {index} must be an object")
+        unknown_fields = sorted(set(asset) - {"path", "content"})
+        if unknown_fields:
+            raise ValueError(f"asset {index} has unknown fields: {', '.join(unknown_fields)}")
+        path = asset.get("path")
+        content = asset.get("content")
+        if not isinstance(path, str) or path == "":
+            raise ValueError(f"asset {index} path must be a non-empty string")
+        if is_preset_test_path(path) and not new_test_asset_allowed(path, existing_preset_tests):
+            raise ValueError(f"paths under tests/ are protected: {path}")
+        if not isinstance(content, str) or content == "":
+            raise ValueError(f"asset {index} content must be a non-empty string")
+        if path in seen_paths:
+            raise ValueError(f"asset {index} duplicate path: {path}")
+        seen_paths.add(path)
+        plan_assets.append(ModelPlanAsset(path=path, content=content))
+    _reject_unusable_python_assets(plan_assets, known_modules)
+
+    plan_patches: list[ModelPlanPatch] = []
+    for index, patch in enumerate(patches, start=1):
+        if not isinstance(patch, dict):
+            raise ValueError(f"patch {index} must be an object")
+        unknown_fields = sorted(set(patch) - {"path", "search_block", "replace_block"})
+        if unknown_fields:
+            raise ValueError(f"patch {index} has unknown fields: {', '.join(unknown_fields)}")
+        path = patch.get("path")
+        search_block = patch.get("search_block")
+        replace_block = patch.get("replace_block")
+        if not isinstance(path, str) or path == "":
+            raise ValueError(f"patch {index} path must be a non-empty string")
+        if is_preset_test_path(path):
+            from onecode.kernel.model_shared import asks_for_new_tests
+
+            if not asks_for_new_tests(task):
+                raise ValueError(f"paths under tests/ are protected: {path}")
+        if not isinstance(search_block, str) or search_block == "":
+            raise ValueError(f"patch {index} search_block must be a non-empty string")
+        if not isinstance(replace_block, str) or replace_block == "":
+            raise ValueError(f"patch {index} replace_block must be a non-empty string")
+        plan_patches.append(
+            ModelPlanPatch(path=path, search_block=search_block, replace_block=replace_block)
+        )
+    return ModelPlan(
+        task=task,
+        assets=plan_assets,
+        patches=plan_patches,
+        execution_steps=execution_steps,
+        no_action_reason=no_action_reason,
+    )
+
+def _reject_unusable_python_assets(assets: list[ModelPlanAsset], known_modules: set[str] | None = None) -> None:
+    module_names = set(known_modules or ())
+    for asset in assets:
+        if not asset.path.endswith(".py"):
+            continue
+        stem = asset.path.replace("\\", "/").rsplit("/", 1)[-1][:-3]
+        if stem and stem != "__init__":
+            module_names.add(stem)
+    for asset in assets:
+        if not asset.path.endswith(".py"):
+            continue
+        try:
+            tree = ast.parse(asset.content)
+        except SyntaxError as exc:
+            raise ValueError(f"{asset.path} is not valid Python") from exc
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    pkg = alias.name.split(".", 1)[0]
+                    if pkg == "pytest":
+                        raise ValueError(f"{asset.path} must not import pytest")
+                    if pkg == "unittest" and not is_preset_test_path(asset.path):
+                        raise ValueError(f"{asset.path} must not import unittest")
+            elif isinstance(node, ast.ImportFrom):
+                if node.level and node.level > 0 and known_modules is None:
+                    raise ValueError(f"{asset.path} must not use a relative import")
+                if not node.module:
+                    continue
+                pkg = node.module.split(".", 1)[0]
+                if pkg == "pytest":
+                    raise ValueError(f"{asset.path} must not import pytest")
+                if pkg == "unittest" and not is_preset_test_path(asset.path):
+                    raise ValueError(f"{asset.path} must not import unittest")
+                parts = node.module.split(".")
+                if parts[0] == "src" and (len(parts) < 2 or parts[1] not in module_names):
+                    missing = parts[1] if len(parts) > 1 else "src"
+                    raise ValueError(f"{asset.path} imports missing module {missing}")
+            elif isinstance(node, ast.Call):
+                func = node.func
+                if isinstance(func, ast.Name) and func.id == "_exit":
+                    raise ValueError(f"{asset.path} must not call {func.id}")
+                elif isinstance(func, ast.Attribute) and func.attr == "_exit":
+                    raise ValueError(f"{asset.path} must not call {func.attr}")
+                if framework := _imported_test_framework(node):
+                    if framework == "pytest" or not is_preset_test_path(asset.path):
+                        raise ValueError(f"{asset.path} must not import {framework}")
+
+def _imported_test_framework(node: ast.Call) -> str | None:
+    func = node.func
+    if isinstance(func, ast.Name) and func.id == "__import__":
+        target = node.args[0] if node.args else None
+    elif isinstance(func, ast.Attribute) and func.attr == "import_module":
+        target = node.args[0] if node.args else None
+    else:
+        return None
+    if not isinstance(target, ast.Constant) or not isinstance(target.value, str):
+        return None
+    root = target.value.split(".", 1)[0]
+    if root in {"unittest", "pytest"}:
+        return root
+    return None
+
+def validate_no_action(value: Any) -> str:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    if isinstance(value, dict):
+        reason = value.get("reason")
+        if isinstance(reason, str) and reason.strip():
+            return reason.strip()
+        for fallback_k in ("detail", "explanation", "summary", "notes"):
+            fb = value.get(fallback_k)
+            if isinstance(fb, str) and fb.strip():
+                return fb.strip()
+    raise ValueError("no_action must contain only reason")
+
+def validate_execution_plan(execution_plan: Any) -> list[ModelExecutionStep]:
+    if not isinstance(execution_plan, dict):
+        raise ValueError("execution_plan must be an object")
+    unknown_fields = sorted(set(execution_plan) - {"steps"})
+    if unknown_fields:
+        raise ValueError(f"execution_plan has unknown fields: {', '.join(unknown_fields)}")
+    steps = execution_plan.get("steps")
+    if not isinstance(steps, list) or not steps:
+        raise ValueError("execution_plan.steps must be a non-empty list")
+
+    parsed_steps = []
+    seen_step_ids: set[str] = set()
+    for index, step in enumerate(steps, start=1):
+        if not isinstance(step, dict):
+            raise ValueError(f"execution step {index} must be an object")
+        unknown_step_fields = sorted(set(step) - {"id", "description", "depends_on", "mode", "tool_calls"})
+        if unknown_step_fields:
+            raise ValueError(f"execution step {index} has unknown fields: {', '.join(unknown_step_fields)}")
+        step_id = step.get("id")
+        description = step.get("description")
+        depends_on = step.get("depends_on", [])
+        mode = step.get("mode", "auto")
+        tool_calls = step.get("tool_calls")
+        if not isinstance(step_id, str) or step_id == "":
+            raise ValueError(f"execution step {index} id must be a non-empty string")
+        if step_id in seen_step_ids:
+            raise ValueError(f"execution step {index} duplicate id: {step_id}")
+        seen_step_ids.add(step_id)
+        if not isinstance(description, str):
+            raise ValueError(f"execution step {index} description must be a string")
+        if not isinstance(depends_on, list) or not all(isinstance(item, str) for item in depends_on):
+            raise ValueError(f"execution step {index} depends_on must be a string list")
+        if mode not in {"auto", "review", "manual"}:
+            raise ValueError(f"execution step {index} mode must be auto, review, or manual")
+        if not isinstance(tool_calls, list) or not tool_calls:
+            raise ValueError(f"execution step {index} tool_calls must be a non-empty list")
+        parsed_steps.append(
+            ModelExecutionStep(
+                id=step_id,
+                description=description,
+                depends_on=depends_on,
+                mode=mode,
+                tool_calls=[
+                    validate_tool_call(step_index=index, call_index=call_index, tool_call=tool_call)
+                    for call_index, tool_call in enumerate(tool_calls, start=1)
+                ],
+            )
+        )
+    return parsed_steps
+
+def validate_tool_call(step_index: int, call_index: int, tool_call: Any) -> ModelToolCall:
+    if not isinstance(tool_call, dict):
+        raise ValueError(f"execution step {step_index} tool {call_index} must be an object")
+    unknown_fields = sorted(set(tool_call) - {"tool_name", "description", "params"})
+    if unknown_fields:
+        raise ValueError(
+            f"execution step {step_index} tool {call_index} has unknown fields: {', '.join(unknown_fields)}"
+        )
+    tool_name = tool_call.get("tool_name")
+    description = tool_call.get("description", "")
+    params = tool_call.get("params")
+    if not isinstance(tool_name, str) or tool_name == "":
+        raise ValueError(f"execution step {step_index} tool {call_index} name must be a non-empty string")
+    if tool_name not in SUPPORTED_MODEL_TOOLS:
+        raise ValueError(f"execution step {step_index} tool {call_index} unsupported tool: {tool_name}")
+    if not isinstance(description, str):
+        raise ValueError(f"execution step {step_index} tool {call_index} description must be a string")
+    if not isinstance(params, dict):
+        raise ValueError(f"execution step {step_index} tool {call_index} params must be an object")
+    if tool_name in {"write_text", "patch_text"}:
+        path_val = params.get("path")
+        if isinstance(path_val, str) and is_preset_test_path(path_val):
+            raise ValueError(f"paths under tests/ are protected: {path_val}")
+    elif tool_name == "git_commit":
+        paths_val = params.get("paths")
+        if isinstance(paths_val, list):
+            for p in paths_val:
+                if isinstance(p, str) and is_preset_test_path(p):
+                    raise ValueError(f"paths under tests/ are protected: {p}")
+    return ModelToolCall(tool_name=tool_name, description=description, params=params)
+
+def extract_response_text(response: dict[str, Any]) -> str:
+    response_id = response.get("id") if isinstance(response.get("id"), str) else None
+    details = response.get("incomplete_details")
+    incomplete_reason = details.get("reason") if isinstance(details, dict) else None
+    if incomplete_reason == "max_output_tokens":
+        raise ModelOutputTruncated(finish_reason=incomplete_reason, response_id=response_id)
+    status = response.get("status")
+    if isinstance(status, str) and status != "completed":
+        raise ModelOutputIncomplete(
+            finish_reason=incomplete_reason if isinstance(incomplete_reason, str) else status or "incomplete",
+            response_id=response_id,
+        )
+    output_text = response.get("output_text")
+    if isinstance(output_text, str) and output_text.strip():
+        return output_text
+    chunks: list[str] = []
+    outputs = response.get("output")
+    for output in outputs if isinstance(outputs, list) else []:
+        if (not isinstance(output, dict) or output.get("type") not in {None, "message"}
+                or output.get("role") not in {None, "assistant"}):
+            continue
+        contents = output.get("content")
+        for content in contents if isinstance(contents, list) else []:
+            if (isinstance(content, dict) and content.get("type") in {None, "text", "output_text"}
+                    and isinstance(content.get("text"), str)):
+                chunks.append(content["text"])
+    text = "".join(chunks)
+    if text.strip():
+        return text
+    raise ModelOutputMissingContent(response_id=response_id)
+
+def json_object_from_model_text(text: str) -> Any:
+    stripped = text.strip()
+    if stripped.startswith("```"):
+        lines = stripped.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        stripped = "\n".join(lines).strip()
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError as exc:
+        start = stripped.find("{")
+        if start == -1:
+            raise
+        try:
+            payload, _end = json.JSONDecoder().raw_decode(stripped[start:])
+        except json.JSONDecodeError:
+            if not stripped.rstrip().endswith("}"):
+                raise ValueError("model response was truncated") from exc
+            raise
+        return payload
+
+def _message_text(content: Any) -> str | None:
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        return None
+    parts: list[str] = []
+    for item in content:
+        if isinstance(item, str):
+            parts.append(item)
+        elif (isinstance(item, dict) and item.get("type") in {None, "text", "output_text"}
+              and isinstance(item.get("text"), str)):
+            parts.append(item["text"])
+    if not parts:
+        return None
+    return "".join(parts)
+
+def workspace_python_modules(workspace: Path) -> set[str]:
+    names: set[str] = set()
+    skip = {".git", ".onecode", ".venv", "venv", "__pycache__", "build", "dist", "node_modules"}
+    for folder in ("src", "tests"):
+        root = workspace / folder
+        if root.is_dir():
+            for path in root.rglob("*.py"):
+                if "__pycache__" in path.parts:
+                    continue
+                stem = path.name[:-3]
+                if stem and stem != "__init__":
+                    names.add(stem)
+    if workspace.is_dir():
+        for item in workspace.iterdir():
+            if item.is_dir() and item.name not in skip and not item.name.startswith("."):
+                for path in item.glob("*.py"):
+                    stem = path.name[:-3]
+                    if stem and stem != "__init__":
+                        names.add(stem)
+    return names
+
+def normalize_model_plan_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    if not isinstance(payload, dict):
+        return payload
+    normalized = dict(payload)
+    if "patches" in normalized and normalized["patches"] is None:
+        normalized["patches"] = []
+    if "assets" in normalized and normalized["assets"] is None:
+        normalized["assets"] = []
+    if isinstance(normalized.get("execution_plan"), dict) and not normalized["execution_plan"].get("steps"):
+        normalized.pop("execution_plan", None)
+    elif "execution_plan" in normalized and normalized["execution_plan"] is None:
+        normalized.pop("execution_plan", None)
+    if "no_action" in normalized:
+        na = normalized["no_action"]
+        if na is False or na is None or na == "":
+            normalized.pop("no_action", None)
+        elif na is True:
+            normalized["no_action"] = {"reason": "no further action required"}
+        elif isinstance(na, str):
+            trimmed = na.strip()
+            if trimmed:
+                normalized["no_action"] = {"reason": trimmed}
+            else:
+                normalized.pop("no_action", None)
+        elif isinstance(na, dict):
+            reason = (
+                na.get("reason")
+                or na.get("detail")
+                or na.get("explanation")
+                or na.get("summary")
+                or na.get("notes")
+                or ""
+            )
+            reason_str = str(reason).strip() if reason else ""
+            if reason_str:
+                normalized["no_action"] = {"reason": reason_str}
+            else:
+                normalized["no_action"] = {"reason": "no further action required"}
+    if not normalized.get("task") or not isinstance(normalized.get("task"), str):
+        normalized["task"] = "workspace_task"
+    if "assets" not in normalized and ("target" in normalized or "path" in normalized) and "content" in normalized:
+        target_path = normalized.get("target") or normalized.get("path")
+        if isinstance(target_path, str) and isinstance(normalized.get("content"), str):
+            normalized["assets"] = [{"path": target_path, "content": normalized["content"]}]
+    if isinstance(normalized.get("assets"), list):
+        fixed_assets: list[dict[str, Any]] = []
+        for a in normalized["assets"]:
+            if isinstance(a, dict):
+                a_copy = dict(a)
+                for meta_key in (
+                    "description", "comment", "comments", "summary",
+                    "explanation", "title", "notes", "rationale", "reason",
+                ):
+                    a_copy.pop(meta_key, None)
+                fixed_assets.append(a_copy)
+        normalized["assets"] = fixed_assets
+    if "patches" not in normalized and isinstance(normalized.get("patch"), dict):
+        normalized["patches"] = [normalized["patch"]]
+    elif "patches" not in normalized and ("search_block" in normalized and "replace_block" in normalized):
+        target_path = normalized.get("path") or normalized.get("target")
+        if isinstance(target_path, str):
+            normalized["patches"] = [{
+                "path": target_path,
+                "search_block": normalized["search_block"],
+                "replace_block": normalized["replace_block"],
+            }]
+    if isinstance(normalized.get("patches"), list):
+        fixed_patches: list[dict[str, Any]] = []
+        for p in normalized["patches"]:
+            if isinstance(p, dict):
+                p_copy = dict(p)
+                for meta_key in (
+                    "description", "comment", "comments", "summary",
+                    "explanation", "title", "notes", "rationale", "reason",
+                    "line", "start_line", "end_line", "index",
+                ):
+                    p_copy.pop(meta_key, None)
+                p_path = p_copy.get("path")
+                if isinstance(p_path, str) and p_path.startswith("/") and not p_path.startswith("//"):
+                    p_copy["path"] = p_path.lstrip("/")
+                if isinstance(p_copy.get("search_block"), list):
+                    p_copy["search_block"] = "".join(
+                        line if line.endswith(("\n", "\r\n")) else line + "\n"
+                        for line in p_copy["search_block"]
+                        if isinstance(line, str)
+                    )
+                if isinstance(p_copy.get("replace_block"), list):
+                    p_copy["replace_block"] = "".join(
+                        line if line.endswith(("\n", "\r\n")) else line + "\n"
+                        for line in p_copy["replace_block"]
+                        if isinstance(line, str)
+                    )
+                fixed_patches.append(p_copy)
+        normalized["patches"] = fixed_patches
+    return normalized
+
+def parse_response_plan(
+    response: dict[str, Any],
+    known_modules: set[str] | None = None,
+    existing_preset_tests: set[str] | None = None,
+) -> ModelPlan:
+    try:
+        payload = json_object_from_model_text(extract_response_text(response))
+    except json.JSONDecodeError as exc:
+        raise ValueError("model response was not valid JSON") from exc
+    if not isinstance(payload, dict):
+        raise ValueError("model response JSON must be an object")
+    return validate_model_plan(
+        normalize_model_plan_payload(payload),
+        known_modules=known_modules,
+        existing_preset_tests=existing_preset_tests,
+    )
+
+def canonical_planning_prompt(planning_context: dict[str, Any] | None = None, task: str | None = None) -> str:
+    context = planning_context if isinstance(planning_context, dict) else {}
+    contract = {
+        "task_mode": context.get("task_mode"),
+        "safe_agent": context.get("safe_agent", {"status": "not_requested", "safety_boundary": "method_only"}),
+        "tools": MODEL_TOOL_CONTRACTS,
+        "output_schema": MODEL_PLAN_SCHEMA,
+    }
+    if "verifier_targets" in context:
+        contract["verifier_targets"] = context["verifier_targets"]
+    user_task = task if isinstance(task, str) else ""
+    lowered = user_task.lower()
+    forbid_execution_plan = (
+        "do not include execution_plan" in lowered
+        or "do not return patches, execution_plan" in lowered
+        or "do not return assets or execution_plan" in lowered
+    )
+    forbid_unittest = "do not import unittest" in lowered
+    tool_sentence = "" if forbid_execution_plan else "Use execution_plan.steps for tool calls. "
+    unittest_sentence = "" if forbid_unittest else "Tests must use the standard-library unittest module, not pytest. "
+    return (
+        "Return only one JSON object matching output_schema. Do not emit tool calling markup or special tokens. "
+        + tool_sentence
+        + "Read-only tools may be planned automatically. Tools with approval=true must only be planned; "
+        "the OneCode host decides approval and execution. Safe-Agent context provides method guidance only. "
+        "If no valid workspace action can be planned, return no_action with a concrete reason. "
+        "To modify existing files in the workspace, prefer patches (with path, search_block, and replace_block) rather than rewriting large files into assets. "
+        "Every asset content must be the complete non-empty file. "
+        + unittest_sentence
+        + "Do not include commentary or markdown fences. Contract: "
+        + json.dumps(contract, ensure_ascii=False, sort_keys=True)
+    )
