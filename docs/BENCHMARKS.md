@@ -220,3 +220,38 @@ Controlled single-repeat (`repeats=1`) comparison executed against the exact sam
 | Timeout Downgrades (HTTP 524) | `0` | `3` | `2` | upstream latency |
 
 - *(Disclosure: single-repeat `repeats=1` A/B results validate directional improvement on this 8-task holdout cohort; upstream latency varied between runs (`406.3s` in Arm A vs `783.5s` in Arm C). Multi-repeat `pass^k` with `repeats >= 3` and Docker sandbox runs remain recommended for production qualification.)*
+
+---
+
+## 7. Multi-Repeat `pass^3` Stability & Large-Repo Diagnostic Baseline (`v1.3b`, commit `4e8ba5e`)
+
+### 7.1 `unseen_v2` Multi-Repeat `pass^3` (`repeats=3`, 12 Live Trials)
+
+Executed with `deepseek-v4.1-flash`, `--repeats 3 --max-turns 25 --adaptive-budget --density compact --sandbox host`, `ONECODE_STREAM_CHAT=1`:
+
+- **Aggregate**: **`12/12 (100.0%)`** pass & deliverable (**`pass^3 = 4/4`**, `counts=[4, 4, 4]`), `12/12` `test_files_untampered`, `repeated_read_count = 0`, `runner_probe_turns = 0`, `invalid_action = 0`.
+- **Medians**: **`6.0`** turns (range `5–22`), **`44,468`** tokens (range `30,156–170,266`), **`3.0`** first patch turn.
+
+| Task ID | `pass^3` | Turns (R1/R2/R3) | Median Turns | Total Tok (R1/R2/R3) | Median Tok | First Patch (R1/R2/R3) |
+|---| :---: | :---: | :---: | :---: | :---: | :---: |
+| `v2_01_lease_queue` | `3/3` | 6 / 6 / 5 | `6` | 42,604 / 55,124 / 36,508 | `42,604` | 3 / 4 / 3 |
+| `v2_02_fx_ledger` | `3/3` | 6 / 10 / 15 | `10` | 44,028 / 98,832 / 134,826 | `98,832` | 4 / 3 / 3 |
+| `v2_03_build_cache` | `3/3` | 5 / 5 / 12 | `5` | 30,156 / 30,778 / 79,021 | `30,778` | 3 / 3 / 10 |
+| `v2_04_query_migrator` | `3/3` | 5 / 6 / 22 | `6` | 38,104 / 44,907 / 170,266 | `44,907` | 3 / 3 / 13 |
+
+- **Tail-variance finding**: Repeat 1 totaled `22` turns / `154,892` tok and Repeat 2 totaled `27` turns / `229,641` tok; Repeat 3 spiked to `54` turns / `420,621` tok solely due to `10` transient upstream HTTP 524 timeouts forcing `read_capacity` down to `12K / 6K`. The `v1.3b` budget-recovery ladder recovered all three outlier runs (`12/12`), motivating raising `_ADAPTIVE_READ_BUDGET_FLOOR` from `12000` to `20000` in `v1.4`.
+
+### 7.2 Large-Repo SWE-bench Lite Diagnostic Run (`django__django-11099`, `sympy__sympy-20590`)
+
+Executed cold-start against real blobless Git checkouts (`--agent-mode terminal --execution-scope full_terminal --max-turns 20`, host mode because Docker was offline locally):
+
+| Instance | Patch Format Audit | Session Status | Host `--score-predictions` | Key Finding |
+|---| :---: | :---: | :---: | :---: |
+| `django__django-11099` | valid (`901` chars) | `halted` (`turn_limit_exhausted`) | `unresolved` (`before=1, after=1`) | Patched both validators to `r'\A[\w.@+-]+\Z'`; T19 passed `auth_tests.test_validators` (22 tests OK), but T20 `finish` hit `broken_syntax_contract` on binary `.pylibs/pytz/zoneinfo/Africa/Abidjan`. |
+| `sympy__sympy-20590` | valid (`512` chars) | `halted` (`preset_test_immutable`) | `unresolved` (`before=1, after=1`) | Added `__slots__ = ()` to `Printable` on Turn 3; T08 halted after local `pip install --target .deps mpmath` created `.deps/mpmath/tests/test_basic_ops.py`. |
+
+- **Honest scoring note**: `--score-predictions` reported `unresolved` (`before=1, after=1`) on both rows because host Python 3.11 lacked `pytz`, `sqlparse`, `asgiref`, and `mpmath` and Docker was offline (`claims_mainstream_parity: false`).
+- **`v1.4` fixes directly motivated by these traces**:
+  1. Raised `_ADAPTIVE_READ_BUDGET_FLOOR` to `20000` so transient HTTP 524 timeouts never pin the session read budget below `20K`.
+  2. Restricted `_validate_source_syntax` to known source/config suffixes before UTF-8 decoding and skipped local dependency directories (`.venv`, `.pylibs`, `.deps`, `node_modules`, `site-packages`, `dist-packages`) in `_finish_source_contract_error`.
+  3. Replaced global `time.sleep` patching in `test_terminal_output_recovery.py` with targeted `_model_retry_backoff` patching to eliminate residual thread timing flakiness.

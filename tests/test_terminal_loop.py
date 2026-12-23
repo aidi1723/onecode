@@ -861,6 +861,37 @@ class TestTerminalSessionExecution(unittest.TestCase):
         self.assertEqual(obs_fail_test.reason, "failing_verification_tests")
         self.assertFalse(self.session.is_finished)
 
+    def test_finish_syntax_gate_skips_binary_non_source_and_dependency_dirs(self) -> None:
+        from onecode.kernel.terminal_actions import _finish_source_contract_error
+        from onecode.kernel.terminal_static_contracts import _validate_source_syntax
+
+        tz_file = self.workspace / ".pylibs" / "pytz" / "zoneinfo" / "Africa" / "Abidjan"
+        tz_file.parent.mkdir(parents=True, exist_ok=True)
+        tz_file.write_bytes(b"TZif2\x00\xff\xfe\x80")
+        self.assertTrue(_validate_source_syntax(tz_file))
+
+        dep_py = self.workspace / ".deps" / "pkg" / "mod.py"
+        dep_py.parent.mkdir(parents=True, exist_ok=True)
+        dep_py.write_text("def broken(:\n", encoding="utf-8")
+
+        corrupt_py = self.workspace / "corrupt.py"
+        corrupt_py.write_bytes(b"\xff\xfe")
+        self.assertFalse(_validate_source_syntax(corrupt_py))
+
+        self.assertIsNone(
+            _finish_source_contract_error(
+                self.session,
+                {".pylibs/pytz/zoneinfo/Africa/Abidjan", ".deps/pkg/mod.py"},
+            )
+        )
+        blocked = _finish_source_contract_error(
+            self.session,
+            {".pylibs/pytz/zoneinfo/Africa/Abidjan", ".deps/pkg/mod.py", "corrupt.py"},
+        )
+        self.assertIsNotNone(blocked)
+        assert blocked is not None
+        self.assertEqual(blocked.reason, "broken_syntax_contract")
+
 
 class TestTerminalPromptAndFaultCoupling(unittest.TestCase):
     def setUp(self) -> None:

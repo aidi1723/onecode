@@ -886,9 +886,22 @@ def _execute_command_raw(
         except (OSError, ValueError, RuntimeError):
             session._command_reconciliation_error = True
 
+_DEPENDENCY_CONTRACT_SKIP_DIRS = frozenset({
+    ".venv",
+    "venv",
+    ".pylibs",
+    ".deps",
+    "node_modules",
+    "site-packages",
+    "dist-packages",
+})
+
+
 def _finish_source_contract_error(session: Any, current_changes: set[str]) -> TerminalObservation | None:
     """Check syntax, undefined names, and downstream exports before acceptance."""
     for rel_path in sorted(current_changes):
+        if any(part in _DEPENDENCY_CONTRACT_SKIP_DIRS for part in rel_path.replace("\\", "/").split("/")):
+            continue
         candidate = session.workspace / rel_path
         if candidate.is_file() and not _validate_source_syntax(candidate):
             return TerminalObservation(

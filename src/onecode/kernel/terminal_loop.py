@@ -1014,7 +1014,7 @@ DEFAULT_PLANNED_READ_BUDGET_CHARS = 36000
 
 _TIMEOUT_READ_LADDER: tuple[int, ...] = (20000, 12000, 6000)
 
-_ADAPTIVE_READ_BUDGET_FLOOR = 12000
+_ADAPTIVE_READ_BUDGET_FLOOR = 20000
 
 def _next_timeout_read_capacity(current_cap: int, source_full_cost: int) -> int:
     if source_full_cost <= 0 or current_cap <= 0:

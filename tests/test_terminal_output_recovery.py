@@ -143,22 +143,22 @@ class TerminalOutputRecoveryTests(unittest.TestCase):
         ):
             with self.subTest(error=error):
                 provider = ScriptedProvider(error, error, error)
-                with patch("onecode.kernel.terminal_loop.time.sleep") as sleep:
+                with patch("onecode.kernel.terminal_loop._model_retry_backoff") as backoff:
                     result = self.run_session(provider)
                 self.assertEqual(len(provider.prompts), 1)
                 self.assertEqual(result["provider_retries"], 0)
-                sleep.assert_not_called()
+                backoff.assert_not_called()
 
     def test_typed_local_budget_exhaustion_is_public_and_nonretryable(self):
         error_type = getattr(model_provider, "ModelResourceBudgetExceeded", None)
         self.assertIsNotNone(error_type)
         error = error_type("call budget exhausted")
         provider = ScriptedProvider(error, error, error)
-        with patch("onecode.kernel.terminal_loop.time.sleep") as sleep:
+        with patch("onecode.kernel.terminal_loop._model_retry_backoff") as backoff:
             result = self.run_session(provider)
         self.assertEqual(result["reason"], "resource_budget_exceeded")
         self.assertEqual(len(provider.prompts), 1)
-        sleep.assert_not_called()
+        backoff.assert_not_called()
 
     def test_real_chat_boundary_does_not_parse_truncated_action_and_preserves_usage(self):
         provider = model_provider.OpenAIChatCompletionsProvider("key")

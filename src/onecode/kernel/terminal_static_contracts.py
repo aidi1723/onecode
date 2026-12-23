@@ -1012,14 +1012,19 @@ def _format_undefined_names_warning(rel_path: str, items: list[tuple[int, str]])
     )
 
 
+_SYNTAX_CHECKED_SUFFIXES = frozenset({".py", ".json", ".go", ".rs", ".ts", ".js", ".c", ".cpp", ".h"})
+
+
 def _validate_source_syntax(path: Path) -> bool:
     """Validate source syntax across Python, JSON, and bracketed multi-language files."""
+    suffix = path.suffix.lower()
+    if suffix not in _SYNTAX_CHECKED_SUFFIXES:
+        return True
     try:
         content = path.read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
         return False
 
-    suffix = path.suffix.lower()
     if suffix == ".py":
         try:
             ast.parse(content)
@@ -1032,9 +1037,7 @@ def _validate_source_syntax(path: Path) -> bool:
             return True
         except (ValueError, json.JSONDecodeError):
             return False
-    elif suffix in {".go", ".rs", ".ts", ".js", ".c", ".cpp", ".h"}:
-        return _check_balanced_brackets(content, language=suffix)
-    return True
+    return _check_balanced_brackets(content, language=suffix)
 
 
 
