@@ -39,11 +39,12 @@ def snapshot_protected_tests(workspace: Path, *, include_contents: bool = True,
     hashes: dict[str, str] = {}
     contents: dict[str, bytes] = {}
     consumed = 0
-    for path in iter_protected_test_paths(workspace, max_entries=max_entries):
-        relative = path.relative_to(workspace).as_posix()
+    root = workspace.resolve()
+    for path in iter_protected_test_paths(root, max_entries=max_entries):
+        relative = path.relative_to(root).as_posix()
         if path.is_symlink():
             raise ValueError('protected test file is a symbolic link')
-        with PathGuard.open_read_target(workspace, relative) as handle:
+        with PathGuard.open_contained(path, root) as handle:
             before = os.fstat(handle.fileno())
             if not stat.S_ISREG(before.st_mode):
                 raise ValueError('protected test file is not regular')

@@ -3486,20 +3486,22 @@ class ExecuteModelPlanApprovalTests(unittest.TestCase):
             "host_reward": 1.0,
         }
 
-        with patch("onecode.kernel.model_planning.traced_provider_plan", return_value=(mock_plan, None)), \
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch("onecode.kernel.model_planning.traced_provider_plan", return_value=(mock_plan, None)), \
              patch("onecode.kernel.model_repair.synthesize_single_asset_repair", return_value=mock_plan), \
              patch("onecode.kernel.model_repair.is_patch_only_repair_plan", return_value=True), \
              patch("onecode.kernel.model_planning.execute_model_plan", return_value=mock_repair_result), \
              patch("onecode.kernel.model_repair._with_sandbox_tests", return_value=mock_verified):
+            tmp_path = Path(tmp)
             res = _run_model_task_repair_loop(
                 result={"status": "verifier_failed", "reason": "verifier_failed"},
                 task="test task",
-                workspace=Path("/tmp"),
+                workspace=tmp_path,
                 run_metadata={"workload_turn_budget": 2},
                 max_repair_attempts=2,
                 active_provider=MagicMock(),
                 model_context=MagicMock(),
-                trace_path=Path("/tmp/trace.jsonl"),
+                trace_path=tmp_path / "trace.jsonl",
                 provider_config=MagicMock(),
                 resolved_model="test-model",
                 http_timeout_seconds=30.0,

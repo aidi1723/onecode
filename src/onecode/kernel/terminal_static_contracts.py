@@ -445,6 +445,11 @@ def _collect_test_contracts(session: Any) -> list[dict[str, Any]]:
     index = _ensure_symbol_index(session)
     mod_set = _modified_paths_set(session)
     test_files = sorted(p for p in index.symbols_by_file if is_any_test_path(p))
+    # Alphabetical sampling of test files + bare symbol-name matching only produces
+    # reliable contracts in small/medium workspaces; in large multi-package repos
+    # it surfaces hundreds of unrelated modules as bogus pending targets.
+    if len(test_files) > 12 or len(index.symbols_by_file) > 64:
+        return []
     raw_entries: list[tuple[str, str, dict[str, list[str]], set[str]]] = []
     file_freq: Counter[str] = Counter()
     direct_file_freq: Counter[str] = Counter()

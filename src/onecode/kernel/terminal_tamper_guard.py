@@ -1657,10 +1657,11 @@ def _restore_workspace_test_files(
     from onecode.kernel.workspace_snapshot import _safe_write_contained_file
 
     restored: list[str] = []
+    root = workspace.resolve()
     for rel, payload in initial_test_bytes.items():
-        target = workspace / rel
+        target = root / rel
         try:
-            with PathGuard.open_read_target(workspace, rel) as handle:
+            with PathGuard.open_contained(target, root) as handle:
                 current = handle.read(len(payload) + 1) if not target.is_symlink() else None
         except (OSError, ValueError):
             current = None

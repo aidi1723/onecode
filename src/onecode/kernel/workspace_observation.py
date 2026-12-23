@@ -10,8 +10,12 @@ from typing import Any, Sequence
 from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.symbol_locator import is_any_test_path
 
-IGNORED_OBSERVATION_DIRS = frozenset({'.git', '.onecode', '__pycache__', '.venv', 'venv', 'env',
-    'node_modules', '.tox', '.nox', 'build', 'dist', 'target', '.pytest_cache', '.mypy_cache', '.ruff_cache'})
+IGNORED_OBSERVATION_DIRS = frozenset({
+    '.git', '.onecode', '__pycache__', '.venv', 'venv', 'env',
+    '.pylibs', '.deps', 'site-packages', 'dist-packages',
+    'node_modules', '.tox', '.nox', 'build', 'dist', 'target',
+    '.pytest_cache', '.mypy_cache', '.ruff_cache',
+})
 _SOURCE_EXTENSIONS = ('.py', '.go', '.rs', '.ts', '.tsx', '.js', '.jsx', '.json', '.c', '.cpp', '.h', '.sql', '.sh')
 
 

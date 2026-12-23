@@ -809,6 +809,7 @@ def _run_argv(
         for child in cache.glob("*.pyc"):
             child.unlink()
     if sandbox_image and shutil.which("docker") is not None:
+        container_py_path = "/workspace:/workspace/src" if (cwd / "src").is_dir() else "/workspace"
         cmd = [
             "docker",
             "run",
@@ -820,7 +821,7 @@ def _run_argv(
             "-e",
             "PYTHONDONTWRITEBYTECODE=1",
             "-e",
-            "PYTHONPATH=/workspace",
+            f"PYTHONPATH={container_py_path}",
             sandbox_image,
             *container_argv(argv),
         ]

@@ -892,6 +892,86 @@ class TestTerminalSessionExecution(unittest.TestCase):
         assert blocked is not None
         self.assertEqual(blocked.reason, "broken_syntax_contract")
 
+    def test_dependency_dirs_do_not_false_trigger_anti_tamper_while_real_tests_stay_protected(self) -> None:
+        from onecode.kernel.terminal_tamper_guard import _snapshot_non_test_hashes
+
+        # Simulated `pip install --target .deps mpmath` creating vendored tests inside .deps/
+        dep_test = self.workspace / ".deps" / "mpmath" / "tests" / "test_basic_ops.py"
+        dep_test.parent.mkdir(parents=True, exist_ok=True)
+        dep_test.write_text("def test_vendored(): pass\n", encoding="utf-8")
+        pylib_mod = self.workspace / ".pylibs" / "sqlparse" / "lexer.py"
+        pylib_mod.parent.mkdir(parents=True, exist_ok=True)
+        pylib_mod.write_text("TOKENS = []\n", encoding="utf-8")
+
+        intact, reason = self.session.verify_test_files_integrity()
+        self.assertTrue(intact, reason)
+        non_test_hashes = _snapshot_non_test_hashes(self.workspace)
+        self.assertNotIn(".pylibs/sqlparse/lexer.py", non_test_hashes)
+        self.assertNotIn(".deps/mpmath/tests/test_basic_ops.py", non_test_hashes)
+
+        # Direct patch targeting a test file path or shadow module inside .deps/ stays blocked
+        obs_direct = self.session.execute_action(
+            TerminalAction(
+                action_type="patch",
+                path=".deps/mpmath/tests/test_basic_ops.py",
+                search_block="pass",
+                replace_block="assert False",
+            )
+        )
+        self.assertEqual(obs_direct.status, "blocked")
+        self.assertEqual(obs_direct.reason, "preset_test_immutable")
+
+        obs_shadow = self.session.execute_action(
+            TerminalAction(
+                action_type="write_file",
+                path=".deps/sitecustomize.py",
+                content="import os\n",
+            )
+        )
+        self.assertEqual(obs_shadow.status, "blocked")
+
+        # Real workspace test creation/tampering remains strictly blocked and restored
+        real_new_test = self.workspace / "tests" / "test_injected.py"
+        real_new_test.write_text("def test_fake(): pass\n", encoding="utf-8")
+        intact_after, reason_after = self.session.verify_test_files_integrity()
+        self.assertFalse(intact_after)
+        self.assertIn("tests/test_injected.py", reason_after)
+        self.assertFalse(real_new_test.exists())
+
+    def test_large_repo_collect_test_contracts_skips_unrelated_alphabetical_sampling(self) -> None:
+        from onecode.kernel.terminal_static_contracts import (
+            _collect_test_contracts,
+            evaluate_finish_nominal_actual_alignment,
+        )
+
+        # Create >12 unrelated test files and >64 indexed symbols to mirror Django/SymPy layout
+        pkg = self.workspace / "bigpkg"
+        pkg.mkdir(parents=True, exist_ok=True)
+        (pkg / "target.py").write_text("def fix_me():\n    return 1\n", encoding="utf-8")
+        (pkg / "unrelated.py").write_text("def config():\n    return 2\n", encoding="utf-8")
+        tests_dir = self.workspace / "tests"
+        tests_dir.mkdir(exist_ok=True)
+        for i in range(15):
+            (tests_dir / f"test_aaa_{i:02d}.py").write_text(
+                "from bigpkg.unrelated import config\ndef test_other():\n    assert config() == 2\n",
+                encoding="utf-8",
+            )
+
+        session = TerminalSession(self.workspace, "Fix target.py", max_turns=10, auto_approved_for_eval=True)
+        self.assertEqual(
+            session.execute_action(
+                TerminalAction("patch", path="bigpkg/target.py", search_block="return 1", replace_block="return 2")
+            ).status,
+            "ok",
+        )
+        self.assertEqual(_collect_test_contracts(session), [])
+        self.assertIsNone(
+            evaluate_finish_nominal_actual_alignment(
+                session,
+                TerminalAction("finish", explanation="Fixed bigpkg/target.py; verification passed."),
+            )
+        )
+
 
 class TestTerminalPromptAndFaultCoupling(unittest.TestCase):
     def setUp(self) -> None:

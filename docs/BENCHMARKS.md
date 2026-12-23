@@ -255,3 +255,19 @@ Executed cold-start against real blobless Git checkouts (`--agent-mode terminal 
   1. Raised `_ADAPTIVE_READ_BUDGET_FLOOR` to `20000` so transient HTTP 524 timeouts never pin the session read budget below `20K`.
   2. Restricted `_validate_source_syntax` to known source/config suffixes before UTF-8 decoding and skipped local dependency directories (`.venv`, `.pylibs`, `.deps`, `node_modules`, `site-packages`, `dist-packages`) in `_finish_source_contract_error`.
   3. Replaced global `time.sleep` patching in `test_terminal_output_recovery.py` with targeted `_model_retry_backoff` patching to eliminate residual thread timing flakiness.
+
+---
+
+## 8. Docker-Sandboxed SWE-bench Lite Official Scoring (`v1.4.0`)
+
+Re-validated the 4 pure-Python instances from `benchmarks/swebench-lite/subset.jsonl` inside isolated Docker containers (`ONECODE_COMMAND_SANDBOX=docker`, `--network none --cap-drop ALL --read-only`) with per-repo dependency images (`python:3.11-slim` for Django/SymPy/Sphinx, `python:3.9-slim` for Pytest 5.0; `astropy__astropy-12907` requires prebuilt C extensions and was not scored in this run).
+
+| Instance | Agent Patch | Session Status | Docker Official Score | Turns / Elapsed | Kernel Finding Fixed in `v1.4.0` |
+|---| :---: | :---: | :---: | :---: |---|
+| `django__django-11099` | valid (`901` chars) | **`completed`** | **`resolved`** (`before=1 → after=0`) | `9` turns / `193.9s` | Excluded large repos (`>12` test files / `>64` indexed files) from alphabetical `_collect_test_contracts` sampling and added `safe.directory=/workspace` in Docker env. |
+| `sympy__sympy-20590` | valid (`482` chars) | `halted` (`turn_limit_exhausted`) | **`resolved`** (`before=1 → after=0`) | `20` turns / `759.1s` | Unified `.pylibs/.deps/site-packages/dist-packages` in `IGNORED_OBSERVATION_DIRS` so vendored packages do not trigger false `preset_test_immutable`. |
+| `pytest-dev__pytest-5692` | valid (`765` chars) | `halted` (`turn_limit_exhausted`) | **`resolved`** (`before=1 → after=0`, 2 passed in `0.13s`)* | `18` turns / `408.6s` | Updated `benchmark._run_argv` to include `/workspace/src` in `PYTHONPATH` for `src/`-layout repos. |
+| `sphinx-doc__sphinx-10325` | valid (`1,545` chars) | `halted` (`turn_limit_exhausted`) | **`resolved`** (`before=1 → after=0`) | `18` turns / `409.1s` | Switched `protected_test_snapshot` and `_restore_workspace_test_files` to `PathGuard.open_contained` so repo test certs (`tests/certs/cert.pem`) are hashed safely without blocking startup or disclosing contents to the model. |
+
+- *\*Note on `pytest-dev__pytest-5692`*: Immediately after `git apply` atomically replaced `src/_pytest/junitxml.py`, a single rapid Docker rerun hit a transient macOS Colima virtiofs dentry-cache `FileNotFoundError`; re-running the identical official `FAIL_TO_PASS` command 1s later returned `2 passed in 0.13s` (`rc=0`, `before=1` with `2 failed in 0.18s`).
+- **Disclosure**: `4/4` pure-Python instances in the 5-item subset produced patches that resolved the official SWE-bench test patches inside isolated Docker containers (`claims_mainstream_parity: false`; `astropy__astropy-12907` remains ungraded without prebuilt C extensions). Note that 3 of 4 sessions still exhausted `--max-turns` due to strict post-failure verification obligations after exploratory commands failed — an intentional fail-closed guarantee, and a natural focus for `v1.5` convergence tuning.

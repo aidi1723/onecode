@@ -237,6 +237,24 @@ class RemainingObservationIntegrationTests(unittest.TestCase):
         tamper._restore_workspace_test_files(self.root, contents, hashes)
         self.assertFalse((self.root / 'tests/test_app.py').is_symlink())
 
+    def test_protected_test_snapshot_hashes_sensitive_fixture_without_model_disclosure(self):
+        from onecode.kernel.path_guard import PathGuard, PathGuardError
+        from onecode.kernel.protected_test_snapshot import snapshot_protected_tests
+
+        cert = self.root / 'tests/certs/cert.pem'
+        cert.parent.mkdir(parents=True, exist_ok=True)
+        cert.write_text('DUMMY TEST CERT\n', encoding='utf-8')
+        hashes, contents = snapshot_protected_tests(self.root)
+        self.assertIn('tests/certs/cert.pem', hashes)
+        self.assertEqual(tamper._detect_test_file_tamper(self.root, hashes), '')
+        self.assertEqual(tamper._restore_workspace_test_files(self.root, contents, hashes), [])
+        with self.assertRaises(PathGuardError):
+            PathGuard.open_read_target(self.root, 'tests/certs/cert.pem')
+        cert.write_text('TAMPERED\n', encoding='utf-8')
+        self.assertIn('tests/certs/cert.pem', tamper._detect_test_file_tamper(self.root, hashes))
+        self.assertEqual(tamper._restore_workspace_test_files(self.root, contents, hashes), ['tests/certs/cert.pem'])
+        self.assertEqual(cert.read_text(encoding='utf-8'), 'DUMMY TEST CERT\n')
+
     def test_simple_command_read_requires_exact_output_and_safe_literal(self):
         from onecode.kernel.workspace_observation import observe_simple_read_result
         (self.root / 'app.py').write_text('VALUE = 1\nNEXT = 2\n')
