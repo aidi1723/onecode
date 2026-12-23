@@ -306,6 +306,67 @@ def is_unavailable_pytest_observation(step_or_fields: Any) -> bool:
     return diagnostic == f"[Errno 2] No such file or directory: {command[0]!r}"
 
 
+_GIT_READ_ONLY_SUBCOMMANDS = frozenset({"diff", "status", "log", "show", "branch"})
+_GIT_CANNOT_HASH_RE = re.compile(r"fatal:\s+cannot hash\s+([^\r\n]+)")
+
+
+def is_sandbox_masked_git_observation(step_or_fields: Any) -> bool:
+    """Detect read-only git inspection failing solely on a sandbox-masked sensitive file."""
+    if isinstance(step_or_fields, dict) and "action_type" in step_or_fields and "command" in step_or_fields:
+        fields = {
+            "action_type": step_or_fields.get("action_type"),
+            "status": step_or_fields.get("status"),
+            "exit_code": step_or_fields.get("exit_code"),
+            "reason": step_or_fields.get("reason"),
+            "command": tuple(step_or_fields.get("command") or ()),
+            "stderr": str(step_or_fields.get("stderr") or ""),
+            "changed_paths": step_or_fields.get("changed_paths"),
+            "content_changes": step_or_fields.get("content_changes") or {},
+            "hard_gate_rollback": step_or_fields.get("hard_gate_rollback") or {},
+        }
+    else:
+        fields = _extract_step_fields(step_or_fields)
+    command = fields["command"]
+    if (fields["action_type"] != "command" or fields["status"] != "error"
+            or fields["exit_code"] != 128 or fields["reason"] is not None
+            or not command or observed_mutation_paths(fields)):
+        return False
+    stderr = str(fields["stderr"] or "")
+    if re.search(r"Traceback|AssertionError|\b(?:FAILED|ERRORS?)\b", stderr):
+        return False
+    unhashable = [match.group(1).strip() for match in _GIT_CANNOT_HASH_RE.finditer(stderr)]
+    if not unhashable:
+        return False
+    if len(command) >= 3 and command[0] in {"bash", "sh", "/bin/bash", "/bin/sh"} and command[1] in {"-c", "-lc", "-cl"}:
+        script_text = str(command[2])
+    else:
+        script_text = " ".join(str(p) for p in command)
+    if re.search(r">>?", script_text):
+        return False
+    saw_git_read = False
+    for sub in re.split(r"[;&|\n]+", script_text):
+        try:
+            sub_tokens = shlex.split(sub)
+        except ValueError:
+            sub_tokens = sub.split()
+        if not sub_tokens:
+            continue
+        first = Path(sub_tokens[0]).name.lower()
+        if first in {"cd", "echo", "pwd"}:
+            continue
+        if first == "git" and len(sub_tokens) >= 2 and sub_tokens[1] in _GIT_READ_ONLY_SUBCOMMANDS:
+            if any(tok.startswith("--output") for tok in sub_tokens):
+                return False
+            saw_git_read = True
+            continue
+        return False
+    if not saw_git_read:
+        return False
+    from onecode.kernel.path_guard import PathGuard
+
+    return all(PathGuard.is_sensitive_read_path(Path(path)) for path in unhashable)
+
+
 def is_substantive_execution_failure(step_or_fields: Any, *, reason: str | None = None) -> bool:
     """Distinguish true runtime/code/test failures from guard/sandbox denials."""
     if isinstance(step_or_fields, dict) and "action_type" in step_or_fields and "status" in step_or_fields:
@@ -316,6 +377,8 @@ def is_substantive_execution_failure(step_or_fields: Any, *, reason: str | None 
     if eff_reason and str(eff_reason) in GUARD_AND_ENV_DENIAL_REASONS:
         return False
     if is_unavailable_pytest_observation(fields):
+        return False
+    if is_sandbox_masked_git_observation(fields):
         return False
     stderr_text = str(fields.get("stderr") or "").strip()
     if stderr_text.startswith("sandbox_required") or stderr_text.startswith("Stagnation warning:"):

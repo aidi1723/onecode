@@ -271,3 +271,27 @@ Re-validated the 4 pure-Python instances from `benchmarks/swebench-lite/subset.j
 
 - *\*Note on `pytest-dev__pytest-5692`*: Immediately after `git apply` atomically replaced `src/_pytest/junitxml.py`, a single rapid Docker rerun hit a transient macOS Colima virtiofs dentry-cache `FileNotFoundError`; re-running the identical official `FAIL_TO_PASS` command 1s later returned `2 passed in 0.13s` (`rc=0`, `before=1` with `2 failed in 0.18s`).
 - **Disclosure**: `4/4` pure-Python instances in the 5-item subset produced patches that resolved the official SWE-bench test patches inside isolated Docker containers (`claims_mainstream_parity: false`; `astropy__astropy-12907` remains ungraded without prebuilt C extensions). Note that 3 of 4 sessions still exhausted `--max-turns` due to strict post-failure verification obligations after exploratory commands failed — an intentional fail-closed guarantee, and a natural focus for `v1.5` convergence tuning.
+
+---
+
+## 9. Full 5/5 Docker-Sandboxed SWE-bench Lite Convergence & Official Scoring (`v1.5.0`)
+
+Re-ran the complete 5-instance subset (`benchmarks/swebench-lite/subset.jsonl`) inside isolated Docker containers (`ONECODE_COMMAND_SANDBOX=docker`, `--network none --cap-drop ALL --read-only`, `--max-turns 20`, `deepseek-v4.1-flash`, `ONECODE_STREAM_CHAT=1`), including `astropy__astropy-12907` with all 17 C extensions prebuilt in a `python:3.9-slim` image and restored via image entrypoint.
+
+| Instance | Patch Chars | Session Status (`v1.4.0` → `v1.5.0`) | Turns | Elapsed (`v1.4.0` → `v1.5.0`) | Docker Official Score |
+|---| :---: | :---: | :---: | :---: | :---: |
+| `django__django-11099` | `901` | `completed` → **`completed`** | `6` (was `9`) | `193.9s` → **`98.95s`** | **`resolved`** (`before=1 → after=0`) |
+| `sympy__sympy-20590` | `1,190` | `halted` → **`completed`** | `20` | `759.1s` → **`391.02s`** | **`resolved`** (`before=1 → after=0`) |
+| `pytest-dev__pytest-5692` | `765` | `halted` → **`completed`** | `12` (was `18`) | `408.6s` → **`88.21s`** | **`resolved`** (`before=1 → after=0`, 2 passed in `0.15s`)\* |
+| `astropy__astropy-12907` | `504` | *(ungraded)* → **`completed`** | `19` | **`346.4s`** | **`resolved`** (`before=1 → after=0`) |
+| `sphinx-doc__sphinx-10325` | `1,492` | `halted` → **`completed`** | `20` (was `18`) | `409.1s` → **`201.51s`** | **`resolved`** (`before=1 → after=0`) |
+
+- **Aggregate**: **`5/5 (100.0%)` `completed`** (up from `1/4` in `v1.4.0`), **`5/5 (100.0%)` valid patches**, **`5/5` official `FAIL_TO_PASS` checks resolved** inside `--network none` Docker containers, zero `sensitive_read_denied` false positives, zero `failing_verification_tests` deadlocks, and zero masked `git status` exit-128 halts.
+- *\*Note on `pytest-dev__pytest-5692`*: Immediately after host-side `git apply` replaced `src/_pytest/junitxml.py`, the back-to-back Docker rerun hit macOS Colima virtiofs stale dentry `FileNotFoundError: '/workspace/src/_pytest/junitxml.py'` (`after=1`); re-running the identical official `FAIL_TO_PASS` command on the same scored checkout returned `2 passed in 0.15 seconds` (`rc=0`; `before=1` with `2 failed in 0.20 seconds`).
+- **Root-cause fixes shipped in `v1.5.0`** (without weakening fail-closed failure resolution):
+  1. Quote/escape-aware `_split_shell_segments` and `shlex.split` in `path_guard.py` (fixes false-positive `sensitive_read_denied` on `grep -rn "a\|b" subdir/` while keeping `echo "$(true; cat .env)"` and recursive `.`/`tests` scans strictly blocked).
+  2. `is_sandbox_masked_git_observation` in `terminal_observations.py` (prevents read-only `git diff`/`git status` failing solely on sandbox `/dev/null`-masked sensitive fixtures with exit 128 from poisoning `finish`).
+  3. Actionable `failing_verification_tests` stderr in `terminal_loop.py` via `_blocking_failure_finish_observation` naming exact blocking turns and commands while keeping `_post_edit_operation_failure` as the single check authority.
+  4. Added `--network none` to `benchmark._run_argv` Docker scoring so blobless clones (e.g., Astropy `setuptools_scm` `git describe --dirty`) never hang attempting network fetches.
+  5. General runtime contract guidance in `scripts/swebench_adapter.py` (commands already execute in `/workspace`; prefer direct argv arrays over `bash -lc` pipelines; use `git diff` over `git status`).
+- **Disclosure**: `claims_mainstream_parity: false` — this built-in 5-instance subset validates kernel convergence, isolation, and end-to-end Docker scoring; broader full SWE-bench Lite evaluation remains separate.

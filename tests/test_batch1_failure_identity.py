@@ -53,6 +53,9 @@ class FailureResolutionTests(unittest.TestCase):
                     model='offline', agent_mode='terminal', approval_mode='scoped_auto', max_turns=4)
                 code, inspection = inspect_run(root, 'obligation')
             self.assertEqual(result['terminal_steps'][-1]['observation']['reason'], 'failing_verification_tests')
+            finish_stderr = result['terminal_steps'][-1]['observation']['stderr']
+            self.assertIn('T2 (', finish_stderr)
+            self.assertIn('assert VALUE == 3', finish_stderr)
             self.assertNotEqual(result['status'], 'completed')
             self.assertNotEqual(result['delivery_status'], 'deliverable')
             self.assertNotEqual(inspection['delivery_status'], 'deliverable')

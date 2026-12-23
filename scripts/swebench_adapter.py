@@ -505,6 +505,10 @@ def format_swebench_prompt(instance: dict[str, Any]) -> str:
         "Do not invent a src/ prefix unless that directory is present.",
         "",
         "## How to verify",
+        "Commands already execute in the repository root (/workspace); do not prefix commands with 'cd /repo'.",
+        "Prefer direct argv arrays (not 'bash -lc \"... | tail\"' pipelines), because pipes mask exit codes "
+        "and shell wrappers prevent failure-resolution matching. Use 'git diff' (not 'git status') to review edits, "
+        "and avoid unverified ad-hoc 'python -c' snippets after editing that could leave an unresolved failure on the session.",
         "The command below names the official evaluation targets. "
         "Those nodes are added by the official evaluation patch and may be absent from the baseline tree:",
         swebench_test_command(instance),

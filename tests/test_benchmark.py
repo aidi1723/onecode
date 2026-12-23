@@ -748,3 +748,29 @@ class BenchmarkTests(unittest.TestCase):
 
         self.assertEqual(result["status"], "resolved")
         self.assertEqual(result["after_returncode"], 0)
+
+    def test_run_argv_docker_uses_network_none(self):
+        import subprocess
+        from unittest.mock import patch
+
+        from onecode.benchmark import _run_argv
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path(tmp)
+            captured = []
+
+            def fake_run(cmd, **_kwargs):
+                captured.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0)
+
+            with (
+                patch("onecode.benchmark.shutil.which", return_value="/usr/bin/docker"),
+                patch("onecode.benchmark.subprocess.run", side_effect=fake_run),
+            ):
+                rc = _run_argv(["python", "-V"], cwd, 30, sandbox_image="onecode-swebench:astropy")
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured), 1)
+        cmd = captured[0]
+        idx = cmd.index("--network")
+        self.assertEqual(cmd[idx + 1], "none")

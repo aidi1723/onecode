@@ -827,6 +827,68 @@ def _detect_recursive_sensitive_read(cls: type[PathGuard], workspace_root: Path,
     return None
 
 
+def _split_shell_segments(cmd_str: str) -> list[str]:
+    """Split shell command on unquoted separators outside $(...) command substitution."""
+    segments: list[str] = []
+    buf: list[str] = []
+    quote: str | None = None
+    escaped = False
+    subst_depth = 0
+    idx = 0
+    length = len(cmd_str)
+    while idx < length:
+        ch = cmd_str[idx]
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            idx += 1
+            continue
+        if ch == "\\" and quote != "'":
+            buf.append(ch)
+            escaped = True
+            idx += 1
+            continue
+        if quote is not None:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            elif quote == '"' and ch == "$" and idx + 1 < length and cmd_str[idx + 1] == "(":
+                subst_depth += 1
+                buf.append("(")
+                idx += 2
+                continue
+            elif quote == '"' and subst_depth > 0 and ch == ")":
+                subst_depth -= 1
+            elif quote == '"' and subst_depth > 0 and ch in {";", "&", "|", "\n"}:
+                buf.pop()
+                seg = "".join(buf).strip()
+                if seg:
+                    segments.append(seg)
+                buf = []
+                idx += 1
+                continue
+            idx += 1
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            buf.append(ch)
+            idx += 1
+            continue
+        if ch in {";", "&", "|", "\n"}:
+            seg = "".join(buf).strip()
+            if seg:
+                segments.append(seg)
+            buf = []
+            idx += 1
+            continue
+        buf.append(ch)
+        idx += 1
+    tail = "".join(buf).strip()
+    if tail:
+        segments.append(tail)
+    return segments
+
+
 def _detect_command_sensitive_read(
     cls: type[PathGuard],
     workspace_root: Path,
@@ -847,20 +909,21 @@ def _detect_command_sensitive_read(
         if cls.is_sensitive_read_path(Path(clean)):
             return f"Input redirection reads protected sensitive path '{clean}'"
 
-    for sub in re.split(r"[;&|\n]+", cmd_str):
-        sub_clean = sub.strip()
-        if not sub_clean:
-            continue
-        sub_tokens = [t.strip().strip('"\'') for t in sub_clean.split() if t.strip()]
+    for sub_clean in _split_shell_segments(cmd_str):
+        sub_tokens = [t.strip().strip('"\'`()') for t in sub_clean.split() if t.strip()]
         if not sub_tokens:
             continue
+        try:
+            search_tokens = shlex.split(sub_clean)
+        except ValueError:
+            search_tokens = sub_tokens
         unwrapped = _unwrap_command_wrappers(sub_tokens)
         all_tokens = list(dict.fromkeys(sub_tokens + unwrapped))
         for tok in all_tokens:
             if tok.startswith("-") and not (tok.startswith("--file=") or tok.startswith("-f=")):
                 continue
             clean_tok = tok.split("=", 1)[1] if "=" in tok and tok.startswith("-") else tok
-            clean_tok = clean_tok.removeprefix("./").rstrip("/")
+            clean_tok = clean_tok.strip('"\'`()').removeprefix("./").rstrip("/")
             if not clean_tok:
                 continue
             if ":" in clean_tok and not clean_tok.startswith("http:") and not clean_tok.startswith("https:"):
@@ -871,7 +934,7 @@ def _detect_command_sensitive_read(
             if cls.is_sensitive_read_path(Path(clean_tok)) or cls.is_sensitive_read_path(Path(norm_tok)):
                 return f"Command references protected sensitive path '{clean_tok}'"
         if check_recursive:
-            recursive_hit = _detect_recursive_sensitive_read(cls, workspace_root, sub_tokens)
+            recursive_hit = _detect_recursive_sensitive_read(cls, workspace_root, search_tokens)
             if recursive_hit:
                 return recursive_hit
 

@@ -814,6 +814,8 @@ def _run_argv(
             "docker",
             "run",
             "--rm",
+            "--network",
+            "none",
             "-v",
             f"{cwd.resolve().as_posix()}:/workspace",
             "-w",

@@ -313,3 +313,55 @@ class RemainingObservationIntegrationTests(unittest.TestCase):
         self.assertEqual(external.read_text(), 'external')
         self.assertFalse(target.is_symlink())
         self.assertEqual(target.read_text(), 'original')
+
+    def test_quoted_pipe_grep_targets_subdir_without_false_sensitive_block(self):
+        from onecode.kernel.path_guard import PathGuard
+
+        (self.root / 'sphinx').mkdir()
+        (self.root / 'sphinx' / 'ext.py').write_text('inherited_members = True\n')
+        (self.root / 'tests' / 'certs').mkdir(parents=True)
+        (self.root / 'tests' / 'certs' / 'cert.pem').write_text('CERT_FIXTURE\n')
+
+        allowed = (
+            'bash',
+            '-lc',
+            r'''cd /workspace && grep -rn "inherited.members\|inherited_members" sphinx --include=*.py | grep -v 'ext/autodoc/__init__.py' ''',
+        )
+        self.assertIsNone(PathGuard.detect_command_sensitive_read(self.root, allowed))
+        self.assertIsNotNone(PathGuard.detect_command_sensitive_read(self.root, ('bash', '-lc', 'grep -rn "a|b" .')))
+        self.assertIsNotNone(PathGuard.detect_command_sensitive_read(self.root, ('bash', '-lc', 'grep -rn foo tests')))
+        self.assertIsNotNone(PathGuard.detect_command_sensitive_read(self.root, ('bash', '-lc', 'echo "$(true; cat .env)"')))
+
+    def test_sandbox_masked_git_status_is_not_substantive_failure(self):
+        from onecode.kernel.terminal_observations import (
+            is_sandbox_masked_git_observation,
+            is_substantive_execution_failure,
+        )
+
+        masked = {
+            'turn_index': 12,
+            'action_type': 'command',
+            'command': ('bash', '-lc', 'cd /workspace && git diff && git status --short'),
+            'status': 'error',
+            'exit_code': 128,
+            'reason': None,
+            'stdout': '',
+            'stderr': (
+                'error: tests/certs/cert.pem: unsupported file type\n'
+                'fatal: cannot hash tests/certs/cert.pem\n'
+            ),
+            'changed_paths': (),
+        }
+        self.assertTrue(is_sandbox_masked_git_observation(masked))
+        self.assertFalse(is_substantive_execution_failure(masked))
+
+        for bad in (
+            {**masked, 'stderr': 'fatal: cannot hash app.py\n'},
+            {**masked, 'exit_code': 1},
+            {**masked, 'changed_paths': ('app.py',)},
+            {**masked, 'command': ('bash', '-lc', 'git status && python3 -c "assert False"')},
+            {**masked, 'stderr': 'AssertionError\nfatal: cannot hash tests/certs/cert.pem\n'},
+        ):
+            with self.subTest(bad=bad):
+                self.assertFalse(is_sandbox_masked_git_observation(bad))
+                self.assertTrue(is_substantive_execution_failure(bad))

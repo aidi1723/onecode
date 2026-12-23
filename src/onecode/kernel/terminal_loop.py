@@ -399,6 +399,29 @@ def _revalidate_terminal_action(action: TerminalAction) -> TerminalAction:
             raw_action.pop(optional_key, None)
     return TerminalAction.from_dict(raw_action)
 
+def _blocking_failure_finish_observation(blocking_failures: Sequence[TerminalStep]) -> TerminalObservation:
+    """Format an actionable finish error naming the exact unresolved steps."""
+    labels = []
+    for step in blocking_failures[:4]:
+        if step.action.command:
+            raw_label = " ".join((Path(step.action.command[0]).name, *step.action.command[1:]))
+        else:
+            raw_label = step.action.path or step.action.action_type
+        raw_label = raw_label.replace("\n", " ")
+        if len(raw_label) > 120:
+            raw_label = raw_label[:117] + "..."
+        labels.append(f"T{step.turn_index} ({raw_label})")
+    extra = f" (+{len(blocking_failures) - 4} more)" if len(blocking_failures) > 4 else ""
+    return TerminalObservation(
+        action_type="finish", status="error", reason="failing_verification_tests",
+        stderr=(
+            f"Cannot finish: unresolved failure(s) [{', '.join(labels)}{extra}]. "
+            "Re-run the matching passing verification command directly (avoid bash -lc/pipe wrappers) "
+            "or apply a targeted fix before finishing; unrelated successful commands and empty patches do not resolve it."
+        ),
+    )
+
+
 class TerminalSession:
     """Manages multi-turn stateful terminal interaction in the workspace sandbox."""
 
@@ -655,7 +678,7 @@ class TerminalSession:
         if protected_obs is not None:
             return protected_obs
         has_modified = bool(current_changes)
-        from onecode.kernel.terminal_prompt_projection import _post_edit_operation_failure
+        from onecode.kernel.terminal_prompt_projection import _post_edit_operation_failure, _post_edit_operation_failures
 
         if self._explicit_verifiers is not None and self.verifier_specs:
             acceptance = _run_explicit_finish_verifiers(self)
@@ -669,12 +692,10 @@ class TerminalSession:
             if contract_error is not None:
                 return contract_error
         unresolved_steps = [step for step in self.steps if not _explicit_verifiers_resolve_failure(self, step)]
-        if _post_edit_operation_failure(unresolved_steps) is not None:
-            return TerminalObservation(
-                action_type="finish", status="error", reason="failing_verification_tests",
-                stderr="Cannot finish: an executed operation failed or lacks complete test evidence. "
-                       "Repair and re-verify; unrelated successful commands and empty patches do not resolve it.",
-            )
+        primary_failure = _post_edit_operation_failure(unresolved_steps)
+        if primary_failure is not None:
+            blocking_failures = _post_edit_operation_failures(unresolved_steps) or [primary_failure]
+            return _blocking_failure_finish_observation(blocking_failures)
         if (
             is_governance_enabled() and self._pending_regime_shift_recheck
             and not self.sandbox_denied
