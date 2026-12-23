@@ -104,6 +104,32 @@ class TestSWEBenchAdapter(unittest.TestCase):
             setup_swebench_workspace(pytest_inst, pytest_ws)
         self.assertFalse(any(cmd and cmd[0] == "docker" for cmd in calls))
 
+    def test_setup_fails_closed_on_checkout_mismatch(self) -> None:
+        cache_dir = self.root / "cache"
+        (cache_dir / "sympy" / ".git").mkdir(parents=True)
+        ws = self.root / "ws-mismatch"
+
+        def fake_run(cmd, **_kwargs):
+            parts = [str(x) for x in cmd]
+            if parts[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout="deadbeef\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        inst = {"repo": "sympy/sympy", "base_commit": "62000f37b8821573ba00280524ffb4ac4a380875"}
+        with patch("scripts.swebench_adapter.subprocess.run", side_effect=fake_run):
+            with self.assertRaisesRegex(RuntimeError, "verification failed"):
+                setup_swebench_workspace(inst, ws, repo_cache_dir=cache_dir)
+
+        def fake_checkout_fail(cmd, **_kwargs):
+            parts = [str(x) for x in cmd]
+            if parts[:2] == ["git", "checkout"]:
+                return subprocess.CompletedProcess(cmd, 128, stdout="", stderr="checkout error")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with patch("scripts.swebench_adapter.subprocess.run", side_effect=fake_checkout_fail):
+            with self.assertRaisesRegex(RuntimeError, "git checkout failed"):
+                setup_swebench_workspace(inst, self.root / "ws-fail", repo_cache_dir=cache_dir)
+
     def test_format_swebench_prompt(self) -> None:
         inst = {
             "instance_id": "django__django-11099",

@@ -157,7 +157,7 @@ def setup_swebench_workspace(
                 check=False,
             )
         if (cached_repo / ".git").is_dir():
-            subprocess.run(
+            cloned = subprocess.run(
                 [
                     "git",
                     "clone",
@@ -168,10 +168,49 @@ def setup_swebench_workspace(
                     str(workspace_dir),
                 ],
                 capture_output=True,
+                text=True,
                 check=False,
             )
+            if cloned.returncode != 0:
+                raise RuntimeError(f"git clone failed for {repo}: {(cloned.stderr or '').strip()}")
             if base_commit:
-                subprocess.run(["git", "checkout", base_commit], cwd=workspace_dir, capture_output=True, check=False)
+                present = subprocess.run(
+                    ["git", "cat-file", "-e", f"{base_commit}^{{commit}}"],
+                    cwd=workspace_dir,
+                    capture_output=True,
+                    check=False,
+                )
+                if present.returncode != 0:
+                    fetched = subprocess.run(
+                        ["git", "fetch", "--depth", "1", "origin", base_commit],
+                        cwd=workspace_dir,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    if fetched.returncode != 0:
+                        raise RuntimeError(f"git fetch failed for {repo}@{base_commit}: {(fetched.stderr or '').strip()}")
+                checked = subprocess.run(
+                    ["git", "checkout", "--force", base_commit],
+                    cwd=workspace_dir,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                if checked.returncode != 0:
+                    raise RuntimeError(f"git checkout failed for {repo}@{base_commit}: {(checked.stderr or '').strip()}")
+                head = subprocess.run(
+                    ["git", "rev-parse", "HEAD"],
+                    cwd=workspace_dir,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                actual_head = (head.stdout or "").strip().lower()
+                if head.returncode != 0 or not actual_head.startswith(base_commit.lower()):
+                    raise RuntimeError(
+                        f"git checkout verification failed for {repo}: expected {base_commit}, got {actual_head or 'unknown'}"
+                    )
             _prepare_repo_prerequisites(repo, workspace_dir)
             return workspace_dir
 

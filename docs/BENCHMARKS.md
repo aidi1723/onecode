@@ -295,3 +295,31 @@ Re-ran the complete 5-instance subset (`benchmarks/swebench-lite/subset.jsonl`) 
   4. Added `--network none` to `benchmark._run_argv` Docker scoring so blobless clones (e.g., Astropy `setuptools_scm` `git describe --dirty`) never hang attempting network fetches.
   5. General runtime contract guidance in `scripts/swebench_adapter.py` (commands already execute in `/workspace`; prefer direct argv arrays over `bash -lc` pipelines; use `git diff` over `git status`).
 - **Disclosure**: `claims_mainstream_parity: false` — this built-in 5-instance subset validates kernel convergence, isolation, and end-to-end Docker scoring; broader full SWE-bench Lite evaluation remains separate.
+
+---
+
+## 10. Unbiased External Unseen SWE-bench Lite Acceptance (`12` Tasks, `v1.5.0`)
+
+Mechanically selected 12 completely unseen tasks from official `princeton-nlp/SWE-bench_Lite` (excluding all 5 built-in instances, sorted strictly by `instance_id` within version buckets compatible with the existing Docker images; zero cherry-picking). Pre-check confirmed all 12 baseline Docker test environments (`before_rc=1` for 11/12; `before_rc=3` INTERNALERROR for `pytest-dev__pytest-7168`, which is the reported bug itself).
+
+Executed inside isolated Docker containers (`ONECODE_COMMAND_SANDBOX=docker`, `--network none --cap-drop ALL --read-only`, `--max-turns 20`, `deepseek-v4.1-flash`, `ONECODE_STREAM_CHAT=1`):
+
+| # | Instance | Repo (`version`) | Patch Chars | Session Status / Reason | Docker Official Score |
+|---|---|:---:|:---:|---|:---:|
+| 1 | `django__django-10914` | django (`3.0`) | `2,257` | `halted` (`preset_test_immutable`: patched `django/test/signals.py`) | **`resolved`** (`1 → 0`) |
+| 2 | `django__django-10924` | django (`3.0`) | `561` | `halted` (`preset_test_immutable`: dynamic `os.path.join` write in `python -c`) | **`resolved`** (`1 → 0`) |
+| 3 | `django__django-11001` | django (`3.0`) | `624` | `halted` (`turn_limit_exhausted`: post-patch command error blocked `finish`) | **`resolved`** (`1 → 0`) |
+| 4 | `django__django-11019` | django (`3.0`) | `4,958` | `halted` (`turn_limit_exhausted`) | **`resolved`** (`1 → 0`) |
+| 5 | `sympy__sympy-18057`\* | sympy (`1.6`) | `0` | `halted` (`provider_error`, `175.7s`, clean re-run at verified `HEAD`) | `unresolved` (`empty_model_patch`) |
+| 6 | `sympy__sympy-18087` | sympy (`1.6`) | `1,713` | `halted` (`turn_limit_exhausted`) | **`resolved`** (`1 → 0`) |
+| 7 | `sympy__sympy-18189` | sympy (`1.6`) | `657` | `halted` (`provider_error` after landing fix) | **`resolved`** (`1 → 0`) |
+| 8 | `sympy__sympy-18199` | sympy (`1.6`) | `563` | `halted` (`provider_error` before repair) | `unresolved` (`1 → 1`, `test_solve_modular`) |
+| 9 | `pytest-dev__pytest-6116`† | pytest (`5.2`) | `378` | **`completed`** | **`resolved`** (`2 passed in 0.17s`) |
+| 10 | `pytest-dev__pytest-7168` | pytest (`5.4`) | `546` | **`completed`** | **`resolved`** (`3 → 0`) |
+| 11 | `sphinx-doc__sphinx-10451` | sphinx (`5.1`) | `0` | `halted` (`provider_error`, `200.9s`) | `unresolved` (`empty_model_patch`) |
+| 12 | `sphinx-doc__sphinx-8713` | sphinx (`4.0`) | `952` | `halted` (`provider_error` before repair) | `unresolved` (`1 → 1`) |
+
+- **Aggregate**: **`8/12 (66.7%)` overall `resolved`** (`django` `4/4`, `pytest` `2/2`, `sympy` `2/4`, `sphinx` `0/2`); **`7/7` non-interrupted sessions resolved** (plus `sympy__sympy-18189` landed a resolving patch prior to upstream `provider_error`, i.e., `8/8` when not prematurely aborted by upstream endpoint drops). All 4 `unresolved` rows experienced upstream `provider_error` interruptions (`18057`, `18199`, `10451`, `8713`).
+- *\*`sympy__sympy-18057`*: The initial run caught a real adapter defect in `scripts/swebench_adapter.py` (`git checkout base_commit` used `check=False`, silently leaving a partial checkout of `master` and producing a 10.28 MB diff). Fixed to fail closed (`git fetch` fallback, `git checkout --force`, and `git rev-parse HEAD` verification) with unit tests, then cleanly re-run at exact commit `62000f37b8821573ba00280524ffb4ac4a380875` where it halted cleanly on `provider_error` with `0` chars.
+- *†`pytest-dev__pytest-6116`*: Same macOS Colima virtiofs stale dentry race immediately after host-side `git apply`; re-running the identical official `FAIL_TO_PASS` command on the scored checkout returned `2 passed in 0.17s` (`rc=0`).
+- **Known operational boundaries & disclosure**: Zero kernel crashes and zero false-positive completions across all 12 unseen tasks. Main observed friction in live runs is upstream LLM endpoint stability (`provider_error` hit 5/12 sessions) and strict anti-tamper / fail-closed turn budgets on large repos (`django/test/signals.py` protection, dynamic `os.path.join` writes in `python -c`, and `turn_limit_exhausted`). `claims_mainstream_parity: false`.
