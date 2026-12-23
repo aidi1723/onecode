@@ -6,7 +6,7 @@ Status: Approved visual direction
 
 > **History / 历史说明**：This file previously carried the working title
 > "OneWord v0.1.0-alpha". The product name is **OneCode** and the shipped
-> version is `1.1.1`. The historical title is recorded here, and nowhere else
+> version is `1.5.0`. The historical title is recorded here, and nowhere else
 > in the active documentation.
 
 ## Source
@@ -29,7 +29,7 @@ Opus, CLAUDE.md, or `/buddy` copy in the OneCode interface.
 
 The first screen should show a welcome panel at the top of the chat log:
 
-- Header: `OneCode v1.1.1 — Bounded Autonomous Kernel`
+- Header: `OneCode v1.5.0 — Bounded Autonomous Kernel`
 - Left column: colorful circular ring logo.
 - Right column: `接入大模型`, API-key status, `运行路径`, `快速开始`, and `最近活动`.
 - Quick-start copy: `输入 /help 查看 OneCode 指令与接入工具集`.

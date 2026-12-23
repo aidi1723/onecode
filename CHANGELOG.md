@@ -1,5 +1,33 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+- **SWE-bench Harness Fail-Closed Checkout (`f9ab52e`)**: `scripts/swebench_adapter.py` now checks `git clone`, `git fetch`, and `git checkout --force` exit codes and verifies `git rev-parse HEAD == base_commit` instead of silently continuing on partial checkouts (`tests/test_swebench_adapter.py`).
+- **External Unseen Acceptance & Closeout Docs**: Recorded the mechanically selected 12-task unseen Docker SWE-bench Lite acceptance report (`8/12` overall `resolved`, `7/7` uninterrupted `resolved`) in `docs/BENCHMARKS.md` (§10) and aligned phase closeout documentation in `docs/RELEASE_CLOSEOUT_v1.5.0.md`.
+
+## [1.5.0] - 2026-12-23
+
+### Added & Fixed
+- **Quote/Escape-Aware Shell Guard**: Added `_split_shell_segments` and `shlex.split` tokenization in `src/onecode/kernel/path_guard.py`, eliminating false-positive `sensitive_read_denied` blocks on quoted-pipe recursive searches (e.g. `grep -rn "a\|b" subdir/`) while preserving blocks on `$(...)` command substitutions and `.`/`tests` scans.
+- **Sandbox-Masked Git Status Exemption**: Added `is_sandbox_masked_git_observation` in `src/onecode/kernel/terminal_observations.py` so read-only `git` exit-128 collisions with `/dev/null`-masked sensitive fixtures do not poison `finish`.
+- **Actionable `failing_verification_tests` Feedback**: Extracted `_blocking_failure_finish_observation` in `src/onecode/kernel/terminal_loop.py` to name exact blocking turns and commands while keeping `_post_edit_operation_failure` as the single check authority.
+- **Offline Docker Scoring Isolation**: Added `--network none` to `src/onecode/benchmark.py` `_run_argv` so blobless clones never hang fetching objects during `setuptools_scm` metadata checks.
+- **Runtime Contract Guidance & Full 5/5 Validation**: Clarified `/workspace` cwd, direct argv arrays, and `git diff` usage in `scripts/swebench_adapter.py`. Verified **5/5 `completed` and `resolved`** on the built-in Docker SWE-bench Lite subset (including `astropy__astropy-12907` with prebuilt C extensions; `claims_mainstream_parity: false`).
+- **Tests**: Expanded regression coverage to `2,920` passing unit tests (`skipped=5`, `87%` coverage, `mypy` `167` source files, `ruff` clean).
+
+## [1.4.0] - 2026-12-23
+
+### Fixed
+- **Unified Dependency-Dir Ignore List**: Added `.pylibs`, `.deps`, `site-packages`, and `dist-packages` to `IGNORED_OBSERVATION_DIRS` in `workspace_observation.py` and reused it in `terminal_actions.py`.
+- **Docker Git Safe Directory & `src/` Layout**: Injected `GIT_CONFIG_*` `safe.directory=/workspace` in `sandbox.py`; added `/workspace/src` to `PYTHONPATH` in `benchmark.py`.
+- **Large-Repo Contract & Fixture Guard**: Excluded large repos (`>12` test files / `>64` indexed files) from alphabetical `_collect_test_contracts` sampling; switched `protected_test_snapshot.py` and `terminal_tamper_guard.py` to `PathGuard.open_contained` for repo test certificates.
+- **Stability & Earlier `v1.2`–`v1.4` Improvements**:
+  - `v1.4` (`f711e1a`): raised `_ADAPTIVE_READ_BUDGET_FLOOR` to `20000`, restricted syntax validation to source suffixes, stabilized retry-backoff tests.
+  - `v1.3b` (`4e8ba5e`): coalesced same-file `read_ranges`, gated eviction hints, stepped read-budget recovery (`-41.5%` turns / `-50.4%` tokens vs `v1.2` on the 8-task holdout; `12/12`, `pass^3 = 4/4` on `unseen_v2`).
+  - `v1.2` (`ef7a24b`, `447fe6f`): decomposed `terminal_loop`, `model_provider`, `model_repair`, and `terminal_prompt_projection` into strict acyclic DAGs.
+- **Verification**: Validated `4/4` pure-Python built-in SWE-bench Lite tasks `resolved` inside isolated Docker containers (`docs/BENCHMARKS.md` §8).
+
 ## [1.1.1] - 2026-12-20
 
 ### Initial Clean Public Release (`onecode-kernel`)

@@ -324,6 +324,13 @@ Full options & environment variables: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE
 
 For reproducible offline suites, multi-file holdout runners (`hard_v1`, `unseen_v2`), and SWE-bench Lite commands, see **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
+### Phase Closeout & Live Docker SWE-bench Lite Summary (`v1.5.0`) / 阶段收尾与实测汇总
+
+- **Built-in Docker SWE-bench Lite (`5` tasks, `--network none`)**: **`5/5 (100.0%)` `completed` and `resolved`** (including `astropy__astropy-12907` with prebuilt C extensions).
+- **Unbiased External Unseen SWE-bench Lite (`12` tasks, zero cherry-picking)**: **`8/12 (66.7%)` overall `resolved`** (`django` `4/4`, `pytest` `2/2` `completed`, `sympy` `2/4`, `sphinx` `0/2`); **`7/7` uninterrupted sessions `resolved`** (all 4 unresolved rows encountered upstream `provider_error`).
+- **Verification Gates**: `verify-meta.sh` **`14/14`**, `verify.sh` **`2,920` tests OK** (`skipped=5`, **`87%`** coverage, `mypy` `167` files), `security_benchmark.py` **`22/22`**, `bench_industrial.py --run-redlines` passed.
+- **Disclosure & Report**: `claims_mainstream_parity: false` — see **[docs/RELEASE_CLOSEOUT_v1.5.0.md](docs/RELEASE_CLOSEOUT_v1.5.0.md)** and **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)** (§8–§10) for full per-task tables, CI run history, and known boundaries.
+
 ---
 
 ## Community / 社区认可与交流
