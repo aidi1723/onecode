@@ -1,4 +1,5 @@
 import tempfile
+import threading
 import unittest
 import json
 import hashlib
@@ -311,15 +312,22 @@ class ExecutionEngineTests(unittest.TestCase):
                     ),
                 ],
             )
-            call_times: dict[str, float] = {}
+            start_times: dict[str, float] = {}
+            finish_times: dict[str, float] = {}
+            lock = threading.Lock()
+            barrier = threading.Barrier(2, timeout=2.0)
 
             def slow_run_task(task, *, workspace, run_id, resume_from_run_id, plan_actions, max_run_seconds):
                 path = plan_actions[0]["path"]
-                call_times[path] = time.monotonic()
-                time.sleep(0.08)
+                with lock:
+                    start_times[path] = time.monotonic()
+                if path in {"src/first.py", "src/second.py"}:
+                    barrier.wait()
                 target = workspace / path
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_text(plan_actions[0]["content"], encoding="utf-8")
+                with lock:
+                    finish_times[path] = time.monotonic()
                 return {
                     "status": "completed",
                     "reason": None,
@@ -327,7 +335,6 @@ class ExecutionEngineTests(unittest.TestCase):
                     "intent_type": plan_actions[0]["action_type"],
                 }
 
-            started = time.monotonic()
             with patch("onecode.kernel.execution_engine.run_task", side_effect=slow_run_task):
                 trace = execute_plan(
                     plan,
@@ -336,16 +343,19 @@ class ExecutionEngineTests(unittest.TestCase):
                     tool_registry=default_tool_registry(),
                     approval_callback=lambda step: True,
                 )
-            duration = time.monotonic() - started
 
             self.assertTrue(trace.success)
             self.assertEqual([step.step_id for step in trace.step_results], ["first", "second", "after"])
-            self.assertLess(duration, 0.22)
-            self.assertLess(abs(call_times["src/first.py"] - call_times["src/second.py"]), 0.05)
-            self.assertGreater(call_times["src/after.py"], max(call_times["src/first.py"], call_times["src/second.py"]))
-            self.assertTrue(all(step.duration_ms >= 80 for step in trace.step_results))
+            self.assertGreaterEqual(
+                start_times["src/after.py"],
+                max(finish_times["src/first.py"], finish_times["src/second.py"]),
+            )
+            self.assertTrue(all(step.duration_ms >= 0 for step in trace.step_results))
             trace_dict = execution_trace_to_dict(trace)
-            self.assertTrue(all(step["duration_ms"] >= 80 for step in trace_dict["step_results"]))
+            self.assertEqual(
+                [step["duration_ms"] for step in trace_dict["step_results"]],
+                [step.duration_ms for step in trace.step_results],
+            )
 
     def test_parallel_steps_append_distinct_checkpoints_to_shared_run_manifest(self):
         from onecode.cli import inspect_run

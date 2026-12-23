@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security support currently applies to the active public release line (`1.5.0`).
+Security support currently applies to the active public release line (`1.5.1`).
 
 ## Reporting A Vulnerability
 

@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.5.0`）
+### 自托管受控自主编码智能体内核（`v1.5.1`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.5.0)                                      |
+|                                        OneCode Kernel (v1.5.1)                                      |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -324,7 +324,7 @@ Full options & environment variables: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE
 
 For reproducible offline suites, multi-file holdout runners (`hard_v1`, `unseen_v2`), and SWE-bench Lite commands, see **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
-### Phase Closeout & Live Docker SWE-bench Lite Summary (`v1.5.0`) / 阶段收尾与实测汇总
+### Phase Closeout & Live Docker SWE-bench Lite Summary (`v1.5.0` / `v1.5.1`) / 阶段收尾与实测汇总
 
 - **Built-in Docker SWE-bench Lite (`5` tasks, `--network none`)**: **`5/5 (100.0%)` `completed` and `resolved`** (including `astropy__astropy-12907` with prebuilt C extensions).
 - **Unbiased External Unseen SWE-bench Lite (`12` tasks, zero cherry-picking)**: **`8/12 (66.7%)` overall `resolved`** (`django` `4/4`, `pytest` `2/2` `completed`, `sympy` `2/4`, `sphinx` `0/2`); **`7/7` uninterrupted sessions `resolved`** (all 4 unresolved rows encountered upstream `provider_error`).

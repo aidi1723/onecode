@@ -1,10 +1,12 @@
 # Changelog
 
-## [Unreleased]
+## [1.5.1] - 2026-12-23
 
 ### Fixed
 - **SWE-bench Harness Fail-Closed Checkout (`f9ab52e`)**: `scripts/swebench_adapter.py` now checks `git clone`, `git fetch`, and `git checkout --force` exit codes and verifies `git rev-parse HEAD == base_commit` instead of silently continuing on partial checkouts (`tests/test_swebench_adapter.py`).
 - **External Unseen Acceptance & Closeout Docs**: Recorded the mechanically selected 12-task unseen Docker SWE-bench Lite acceptance report (`8/12` overall `resolved`, `7/7` uninterrupted `resolved`) in `docs/BENCHMARKS.md` (§10) and aligned phase closeout documentation in `docs/RELEASE_CLOSEOUT_v1.5.0.md`.
+- **Deterministic CI Test Stabilization**: Replaced tight wall-clock sleep/duration assertions in `tests/test_execution_engine.py` with a deterministic `threading.Barrier` parallel-step proof, and widened `20ms` budget margins to `80ms` (with `0.15s` sleeps) in `tests/test_execution_closure_engine.py` to prevent coverage-induced CI races.
+- **Deterministic CI Test Stabilization**: Replaced tight wall-clock sleep/duration assertions in `tests/test_execution_engine.py` with a deterministic `threading.Barrier` parallel-step proof, and widened `20ms` budget margins to `80ms` (with `0.15s` sleeps) in `tests/test_execution_closure_engine.py` to prevent coverage-induced CI races.
 
 ## [1.5.0] - 2026-12-23
 

@@ -1,6 +1,6 @@
 # OneCode `v1.5.0` Phase Closing Report / 阶段收尾报告
 
-- **Release / Version**: `onecode-kernel` **`v1.5.0`** (annotated tag `v1.5.0` at `9bffd20`), post-tag evaluation harness closeout at `f9ab52e`
+- **Release / Version**: `onecode-kernel` **`v1.5.0`** (annotated tag `v1.5.0` at `9bffd20`), final closeout patch **`v1.5.1`** (includes `f9ab52e` fail-closed harness fix, closeout doc alignment, and CI timing-flake hardening)
 - **Closeout Date**: `2026-12-23`
 - **License**: `GPL-3.0-only` (zero third-party runtime kernel dependencies)
 - **Parity Statement**: `claims_mainstream_parity: false`
@@ -99,3 +99,12 @@ All detailed per-task tables and disclosures live in [BENCHMARKS.md](BENCHMARKS.
 2. Add prebuilt Docker images for additional SWE-bench Lite repositories (`scikit-learn`, `matplotlib`, `requests`, `flask`, `pylint`, `xarray`) to scale toward full 300-task evaluation.
 3. Optional: add an atomic in-container `git apply` option in `benchmark.py` to remove macOS Colima virtiofs dentry lag during rapid scoring reruns.
 4. Keep `onecode-kernel` decoupled from any legacy/private repositories and maintain `verify-meta.sh` + `verify.sh` as mandatory release gates.
+
+---
+
+## 8. Final Pre-Release Audit Addendum (`v1.5.1`)
+
+- **Full 555-file sanitization & privacy audit**: Expanded Chinese/pinyin/English legacy-domain and credential/local-path scan reported `0` legacy/metaphysical hits and `0` personal credential/path leaks across all tracked files (public repository description and `GPL-3.0` license metadata verified clean).
+- **Clean-archive wheel & isolated core-only acceptance**: Standalone `onecode-kernel` wheel built from `git archive` passed `scripts/check_wheel_assets.py` (`177` entries, zero legacy/training/gateway modules), isolated core-only venv installation (`--no-index --no-deps`), `onecode doctor` (`production_ready: true`), and `python -B -I scripts/check_installed_core.py` (`50/50` OK).
+- **SBOM & self-audits**: `scripts/generate_sbom.py` emitted valid CycloneDX 1.5 and SPDX 2.3 JSON (`GPL-3.0-only`, `runtime_dependencies_count: 0`); `onecode math-audit` (`64` states, `56` fixed points, `8` energy-decreasing edges, `invariants_ok: true`) and `onecode audit-self` passed.
+- **CI test stabilization**: Replaced tight wall-clock sleep/duration assertions in `tests/test_execution_engine.py` with a deterministic `threading.Barrier` parallel-step proof and widened `20ms` budget margins to `80ms` (`0.15s` sleeps) in `tests/test_execution_closure_engine.py`.

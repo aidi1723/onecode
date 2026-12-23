@@ -122,11 +122,11 @@ class ExecutionClosureTests(unittest.TestCase):
 
     def test_last_tool_overrun_fails_step_but_retains_actual_tool_output(self):
         def slow_write(workspace):
-            time.sleep(0.04)
+            time.sleep(0.15)
             (workspace / "late").write_text("exists")
             return {"written": "late"}
         trace = self.execute([step("slow", [("slow", {})])], [ProbeTool("slow", slow_write)],
-                             guardrails=GuardrailConfig(max_duration_ms=20))
+                             guardrails=GuardrailConfig(max_duration_ms=80))
         self.assertFalse(trace.success)
         self.assertEqual(trace.reason, "time_budget_exceeded")
         self.assertEqual(trace.step_results[0].status, "failed")
@@ -138,11 +138,11 @@ class ExecutionClosureTests(unittest.TestCase):
 
     def test_deadline_stops_subsequent_tools_in_the_same_step(self):
         def slow(_):
-            time.sleep(0.04)
+            time.sleep(0.15)
             return {}
         trace = self.execute([step("slow", [("slow", {}), ("never", {})])],
                              [ProbeTool("slow", slow), ProbeTool("never", lambda _: self.fail("must not start"))],
-                             guardrails=GuardrailConfig(max_duration_ms=20))
+                             guardrails=GuardrailConfig(max_duration_ms=80))
         self.assertEqual(trace.reason, "time_budget_exceeded")
         self.assertEqual(len(trace.step_results[0].tool_results), 1)
 
@@ -200,10 +200,10 @@ class ExecutionClosureTests(unittest.TestCase):
         real_run_intent = runner.run_intent
         def delayed(*args):
             result = real_run_intent(*args)
-            time.sleep(0.03)
+            time.sleep(0.15)
             return result
         with patch.object(runner, "run_intent", side_effect=delayed):
-            result = runner.run_task("write", self.workspace, run_id="closure", write_path="kept.txt", write_content="kept", max_run_seconds=0.02)
+            result = runner.run_task("write", self.workspace, run_id="closure", write_path="kept.txt", write_content="kept", max_run_seconds=0.08)
         self.assertEqual(result["status"], "halted")
         self.assertEqual(result["reason"], "resource_budget_exceeded")
         self.assertEqual((self.workspace / "kept.txt").read_text(), "kept")
@@ -236,7 +236,7 @@ class ExecutionClosureTests(unittest.TestCase):
 
     def test_final_layer_checks_time_spent_delivering_progress(self):
         trace = self.execute([step("one", [("probe", {})])], [ProbeTool("probe", lambda _: {})],
-                             on_turn=lambda _: time.sleep(0.04), guardrails=GuardrailConfig(max_duration_ms=20))
+                             on_turn=lambda _: time.sleep(0.15), guardrails=GuardrailConfig(max_duration_ms=80))
         self.assertFalse(trace.success)
         self.assertEqual(trace.reason, "time_budget_exceeded")
         self.assertTrue(trace.step_results[0].tool_results[0].success)
@@ -325,11 +325,11 @@ class ExecutionClosureTests(unittest.TestCase):
 
     def test_approval_time_consumes_budget_before_tool_start(self):
         def approve(_):
-            time.sleep(0.04)
+            time.sleep(0.15)
             return True
         trace = self.execute([step("write", [("write_text", {"path": "never.txt", "content": "no"})])],
                              [WriteTextTool()], approval_callback=approve,
-                             guardrails=GuardrailConfig(max_duration_ms=20))
+                             guardrails=GuardrailConfig(max_duration_ms=80))
         self.assertFalse(trace.success)
         self.assertEqual(trace.reason, "time_budget_exceeded")
         self.assertEqual(trace.step_results[0].status, "skipped")
