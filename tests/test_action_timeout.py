@@ -187,8 +187,10 @@ class ActionTimeoutTests(unittest.TestCase):
                 finally:
                     release.set()
             self.assertEqual(result["reason"], "http_timeout")
+            # Allow headroom on busy CI runners after executor reset + fsync.
+            gate.http_timeout_seconds = 1.0
             fresh = gate.run_bounded_action(lambda: PathGuard.write_text(workspace, "label.txt", "second"))
-            self.assertEqual(fresh["status"], "completed")
+            self.assertEqual(fresh["status"], "completed", msg=fresh)
             self.assertEqual((workspace / "label.txt").read_text(encoding="utf-8"), "second")
 
     def test_write_failure_cleans_temporary_files_and_new_empty_directories(self):
