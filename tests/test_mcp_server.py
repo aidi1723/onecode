@@ -361,6 +361,56 @@ class McpServerTests(unittest.TestCase):
             self.assertFalse(responses[3]["result"]["isError"])
             self.assertTrue(responses[4]["result"]["isError"])
 
+    def test_mcp_run_task_emits_progress_notifications_when_token_present(self) -> None:
+        from types import SimpleNamespace
+
+        notifications: list[dict[str, object]] = []
+
+        def fake_run_model_task(task: str, **kwargs: object) -> dict[str, object]:
+            on_turn = kwargs.get("on_turn")
+            if callable(on_turn):
+                on_turn({"turn_index": 1, "action": {"action_type": "read_file"}, "observation": {"status": "ok"}})
+                on_turn({"turn_index": 2, "action": {"action_type": "finish"}, "observation": {"status": "ok"}})
+            return {
+                "status": "completed",
+                "run_id": "prog-1",
+                "agent_mode": "terminal",
+                "delivery_status": "deliverable",
+                "turns_completed": 2,
+                "modified_files": [],
+                "verifier_results": [],
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch.dict("os.environ", {"ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp}, clear=False), patch(
+                "onecode.kernel.model_loop.run_model_task",
+                side_effect=fake_run_model_task,
+            ), patch(
+                "onecode.kernel.effective_model_config.resolve_effective_model_config",
+                return_value=SimpleNamespace(model="m", api_key="k", provider="openai-compatible", endpoint="http://127.0.0.1/v1"),
+            ):
+                resp = handle_mcp_message(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": 9,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "onecode_run_task",
+                            "_meta": {"progressToken": "tok-1"},
+                            "arguments": {"workspace": tmp, "task": "check", "max_turns": 5},
+                        },
+                    },
+                    notify=notifications.append,
+                )
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"])
+        self.assertEqual(len(notifications), 2)
+        self.assertEqual(notifications[0]["progressToken"], "tok-1")
+        self.assertEqual(notifications[0]["progress"], 1)
+        self.assertEqual(notifications[0]["total"], 5)
+        self.assertIn("read_file", str(notifications[0]["message"]))
+        self.assertEqual(notifications[1]["progress"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()

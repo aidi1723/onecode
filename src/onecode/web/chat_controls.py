@@ -253,6 +253,7 @@ def format_help_markdown() -> str:
         "- `/readonly <问题>` — 单次锁定 `read_only` 只读分析",
         "- `/run key=value ... -- <任务>` — 单次带覆盖参数执行任务",
         "- `/resume <run_id> [说明]` — 断点续跑指定运行",
+        "- 提示：直连 `OneCode` 支持逐轮流式输出与上述指令；需要原生中文审批弹窗时，请选择预置智能体「OneCode 内核助手」。",
     ])
 
 

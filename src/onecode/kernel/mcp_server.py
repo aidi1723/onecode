@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import os
+from collections.abc import Callable
 from pathlib import Path
 import sys
 from typing import Any
@@ -18,7 +19,7 @@ PROTOCOL_VERSION = "2024-11-05"
 _TOOLS = (
     {
         "name": "onecode_ledger",
-        "description": "List OneCode run ledger summaries for a workspace.",
+        "description": "列出指定工作区的 OneCode 运行账本摘要。",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string"}},
@@ -27,7 +28,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_sandbox",
-        "description": "Run the bounded OneCode sandbox smoke check. It does not accept a caller command.",
+        "description": "运行有界 OneCode 沙箱冒烟检查（不接受调用方自定义命令）。",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string"}},
@@ -36,7 +37,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_verify",
-        "description": "Run the workspace unittest suite or a named verifier preset/policy through the OneCode verifier.",
+        "description": "通过 OneCode 验证器运行工作区 unittest 测试或指定的校验器预设/策略。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -48,7 +49,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_doctor",
-        "description": "Run OneCode environment diagnostics, docker sandbox readiness, and deployment boundary checks.",
+        "description": "运行 OneCode 环境诊断、Docker 沙箱就绪状态与部署边界检查。",
         "inputSchema": {
             "type": "object",
             "properties": {},
@@ -56,7 +57,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_locate",
-        "description": "Locate workspace symbols or failure root-cause locations from a traceback or symbol name.",
+        "description": "根据 traceback 或符号名称定位工作区符号与故障根因位置。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -70,7 +71,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_audit",
-        "description": "Verify the OneCode WAL ledger and report evidence metrics for a workspace.",
+        "description": "校验指定工作区的 OneCode WAL 账本并输出证据指标。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -82,7 +83,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_inspect",
-        "description": "Inspect a specific OneCode run's status, delivery verdict, verification receipts, and rollback state.",
+        "description": "查看指定 OneCode 运行的状态、交付结论、验证回执与回滚状态。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -94,7 +95,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_verifier_presets",
-        "description": "List built-in verifier presets and workspace verifier policy IDs.",
+        "description": "列出内置校验器预设及工作区校验策略 ID。",
         "inputSchema": {
             "type": "object",
             "properties": {"workspace": {"type": "string"}},
@@ -103,7 +104,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_run_task",
-        "description": "Execute a bounded autonomous OneCode coding or inspection task in the workspace with guardrails and rollback.",
+        "description": "在护栏与失败回滚保护下，于工作区执行有界自主 OneCode 编码或只读检查任务。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -121,7 +122,7 @@ _TOOLS = (
     },
     {
         "name": "onecode_resume",
-        "description": "Resume a prior OneCode run inside the workspace with guardrails and rollback.",
+        "description": "在护栏与失败回滚保护下，于工作区断点续跑此前的 OneCode 运行。",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -140,7 +141,11 @@ _TOOLS = (
 )
 
 
-def handle_mcp_message(message: dict[str, Any]) -> dict[str, Any] | None:
+def handle_mcp_message(
+    message: dict[str, Any],
+    *,
+    notify: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any] | None:
     """Answer one JSON-RPC message. Notifications return None."""
     if "id" not in message:
         return None
@@ -157,13 +162,24 @@ def handle_mcp_message(message: dict[str, Any]) -> dict[str, Any] | None:
     if method == "tools/list":
         return _result(request_id, {"tools": list(_TOOLS)})
     if method == "tools/call":
-        return _result(request_id, _call_tool(params))
+        return _result(request_id, _call_tool(params, notify=notify))
     return _error(request_id, -32601, "method not found")
 
 
 def serve_stdio(stdin: Any = None, stdout: Any = None) -> None:
     reader = stdin if stdin is not None else sys.stdin
     writer = stdout if stdout is not None else sys.stdout
+
+    def _emit_notification(method: str, params: dict[str, Any]) -> None:
+        try:
+            writer.write(json.dumps({"jsonrpc": "2.0", "method": method, "params": params}, ensure_ascii=False, separators=(",", ":")) + "\n")
+            writer.flush()
+        except OSError:
+            return
+
+    def _notify_progress(params: dict[str, Any]) -> None:
+        _emit_notification("notifications/progress", params)
+
     for line in reader:
         if not str(line).strip():
             continue
@@ -175,17 +191,32 @@ def serve_stdio(stdin: Any = None, stdout: Any = None) -> None:
             continue
         if not isinstance(message, dict):
             continue
-        response = handle_mcp_message(message)
+        response = handle_mcp_message(message, notify=_notify_progress)
         if response is None:
             continue
-        writer.write(json.dumps(response, separators=(",", ":")) + "\n")
+        writer.write(json.dumps(response, ensure_ascii=False, separators=(",", ":")) + "\n")
         writer.flush()
 
 
-def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
+def _progress_token_from_params(params: dict[str, Any]) -> str | int | None:
+    meta = params.get("_meta")
+    if not isinstance(meta, dict):
+        return None
+    token = meta.get("progressToken")
+    if isinstance(token, bool):
+        return None
+    return token if isinstance(token, (str, int)) else None
+
+
+def _call_tool(
+    params: dict[str, Any],
+    *,
+    notify: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     name = params.get("name")
     raw_args = params.get("arguments")
     arguments: dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
+    progress_token = _progress_token_from_params(params)
 
     if name == "onecode_doctor":
         return _text(_doctor())
@@ -224,9 +255,9 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     if name == "onecode_verifier_presets":
         return _text(_verifier_presets(workspace))
     if name == "onecode_run_task":
-        return _handle_run_task(workspace, arguments, is_resume=False)
+        return _handle_run_task(workspace, arguments, is_resume=False, progress_token=progress_token, notify=notify)
     if name == "onecode_resume":
-        return _handle_run_task(workspace, arguments, is_resume=True)
+        return _handle_run_task(workspace, arguments, is_resume=True, progress_token=progress_token, notify=notify)
     return _text({"status": "failed", "reason": "unknown_tool"}, is_error=True)
 
 
@@ -384,7 +415,14 @@ def _handle_inspect(workspace: Path, arguments: dict[str, Any]) -> dict[str, Any
     return _text(summary, is_error=exit_code != 0)
 
 
-def _handle_run_task(workspace: Path, arguments: dict[str, Any], *, is_resume: bool) -> dict[str, Any]:
+def _handle_run_task(
+    workspace: Path,
+    arguments: dict[str, Any],
+    *,
+    is_resume: bool,
+    progress_token: str | int | None = None,
+    notify: Callable[[dict[str, Any]], None] | None = None,
+) -> dict[str, Any]:
     from onecode.kernel.effective_model_config import model_timeout_seconds_from_env, resolve_effective_model_config
     from onecode.kernel.model_config import read_model_config
     from onecode.kernel.model_loop import run_model_task
@@ -434,6 +472,28 @@ def _handle_run_task(workspace: Path, arguments: dict[str, Any], *, is_resume: b
         approval_mode = os.environ.get("ONECODE_APPROVAL_MODE", "").strip().lower() or "scoped_auto"
         if approval_mode not in {"strict", "scoped_auto"}:
             approval_mode = "scoped_auto"
+        on_turn: Callable[[dict[str, Any]], None] | None = None
+        if progress_token is not None and notify is not None:
+            def _emit_turn_progress(event: dict[str, Any]) -> None:
+                raw_turn = event.get("turn_index") if event.get("turn_index") is not None else event.get("turn")
+                progress = raw_turn if isinstance(raw_turn, int) and not isinstance(raw_turn, bool) else 0
+                action = event.get("action")
+                action_type = action.get("action_type") if isinstance(action, dict) else event.get("event") or "step"
+                obs = event.get("observation")
+                status = obs.get("status") if isinstance(obs, dict) else event.get("status") or "ok"
+                payload: dict[str, Any] = {
+                    "progressToken": progress_token,
+                    "progress": progress,
+                    "message": f"第 {progress} 轮: {action_type} -> {status}"[:200],
+                }
+                if max_turns is not None:
+                    payload["total"] = max_turns
+                try:
+                    notify(payload)
+                except Exception:
+                    return
+
+            on_turn = _emit_turn_progress
         result = run_model_task(
             task,
             workspace=workspace,
@@ -452,6 +512,7 @@ def _handle_run_task(workspace: Path, arguments: dict[str, Any], *, is_resume: b
             max_turns=max_turns,
             verifier_specs=verifier_specs,
             sandbox_config=SandboxConfig(workspace=workspace, workspace_read_only=(scope == "read_only")),
+            on_turn=on_turn,
         )
         summary = _compact_mcp_run_summary(workspace, result)
         return _text(summary, is_error=summary.get("status") != "completed")

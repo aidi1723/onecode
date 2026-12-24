@@ -148,9 +148,12 @@ class ShellLauncherConfigTests(unittest.TestCase):
         self.assertIn("projects:", text)
         self.assertIn("toolCallPreviews:", text)
         self.assertIn("maxRetries: 0", text)
-        self.assertIn("titleConvo: false", text)
-        self.assertNotIn("titleConvo: true", text)
-        self.assertNotIn("titleModel:", text)
+        self.assertIn("titleConvo: true", text)
+        self.assertIn("titleMethod: 'completion'", text)
+        self.assertIn("titleModel: 'onecode-agent'", text)
+        self.assertIn("titlePrompt:", text)
+        self.assertIn("{convo}", text)
+        self.assertIn("执行 OneCode 内核工具 {tool} 前请先审批确认。", text)
         self.assertIn("summarize: false", text)
         self.assertIn("agents:\n    use: true", text)
         self.assertIn("prompts:\n    use: false", text)
@@ -731,6 +734,78 @@ class ShellLauncherCliTests(unittest.TestCase):
         self.assertEqual(launcher.call_args.args[0].librechat_dir, Path("/tmp/shell").resolve())
         self.assertFalse(launcher.call_args.args[0].open_browser)
         self.assertFalse(launcher.call_args.args[0].show_credentials)
+
+    def test_librechat_env_enables_single_process_schedules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            env = build_librechat_env(
+                shell_config(runtime_state_root=Path(tmp) / "state"),
+                {},
+            )
+        self.assertEqual(env["SCHEDULES_SINGLE_PROCESS"], "true")
+
+    def test_ensure_default_agent_is_idempotent(self):
+        from onecode.shell_launcher import DEFAULT_ONECODE_AGENT_NAME, ensure_default_agent
+
+        calls: list[tuple[str, str]] = []
+
+        def fake_http(url, *, method="GET", body=None, token=None, timeout_seconds=10):
+            calls.append((method, url))
+            if url.endswith("/api/auth/login"):
+                return {"token": "jwt-token"}
+            if method == "GET" and url.endswith("/api/agents"):
+                return {"data": []}
+            if method == "POST" and url.endswith("/api/agents"):
+                assert body is not None
+                self.assertEqual(body["name"], DEFAULT_ONECODE_AGENT_NAME)
+                self.assertEqual(len(body["tools"]), 10)
+                return {"id": "agent_default_1"}
+            raise AssertionError((method, url))
+
+        with patch("onecode.shell_launcher._http_json", side_effect=fake_http):
+            self.assertEqual(ensure_default_agent(shell_config(), "http://127.0.0.1:14080"), "agent_default_1")
+        self.assertEqual([m for m, _ in calls], ["POST", "GET", "POST"])
+
+        calls.clear()
+
+        def fake_http_exists(url, *, method="GET", body=None, token=None, timeout_seconds=10):
+            calls.append((method, url))
+            if url.endswith("/api/auth/login"):
+                return {"token": "jwt-token"}
+            return {"data": [{"id": "agent_existing", "name": DEFAULT_ONECODE_AGENT_NAME}]}
+
+        with patch("onecode.shell_launcher._http_json", side_effect=fake_http_exists):
+            self.assertEqual(ensure_default_agent(shell_config(), "http://127.0.0.1:14080"), "agent_existing")
+        self.assertEqual([m for m, _ in calls], ["POST", "GET"])
+
+    def test_apply_librechat_zh_hans_overlay_script(self):
+        import json
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+        sys.path.insert(0, str(repo_root / "scripts"))
+        from apply_librechat_zh_hans import apply_overlay
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lc = Path(tmp) / "lc"
+            (lc / "client" / "src" / "locales" / "en").mkdir(parents=True)
+            (lc / "client" / "src" / "locales" / "zh-Hans").mkdir(parents=True)
+            (lc / "client" / "src" / "locales" / "en" / "translation.json").write_text(
+                json.dumps({"com_ui_approve": "Approve", "com_ui_hello": "Hi {{name}}"}),
+                encoding="utf-8",
+            )
+            (lc / "client" / "src" / "locales" / "zh-Hans" / "translation.json").write_text(
+                json.dumps({"com_ui_hello": "你好 {{name}}"}),
+                encoding="utf-8",
+            )
+            overlay = Path(tmp) / "overlay.json"
+            overlay.write_text(json.dumps({"com_ui_approve": "批准"}), encoding="utf-8")
+            result = apply_overlay(lc, overlay)
+            self.assertEqual(result["missing_after"], 0)
+            self.assertTrue(result["changed"])
+            merged = json.loads((lc / "client" / "src" / "locales" / "zh-Hans" / "translation.json").read_text(encoding="utf-8"))
+            self.assertEqual(merged["com_ui_approve"], "批准")
+            again = apply_overlay(lc, overlay, check_only=True)
+            self.assertFalse(again["changed"])
 
 
 if __name__ == "__main__":
