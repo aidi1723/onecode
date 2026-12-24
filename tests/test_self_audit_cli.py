@@ -10,7 +10,7 @@ from tests.state_policy_adapter import StatePolicy
 
 
 class SelfAuditCliTests(unittest.TestCase):
-    def test_cli_audit_self_reviews_shell_tui_model_and_kernel(self):
+    def test_cli_audit_self_reviews_cli_model_and_kernel(self):
         env = os.environ.copy()
         env["PYTHONPATH"] = "src"
         env["ONECODE_AUDIT_SELF_DEPTH"] = "1"
@@ -32,7 +32,6 @@ class SelfAuditCliTests(unittest.TestCase):
             [check["name"] for check in result["checks"]],
             [
                 "cli_entrypoint",
-                "tui_bootstrap",
                 "model_provider_matrix",
                 "compileall",
                 "unittest",
@@ -40,19 +39,7 @@ class SelfAuditCliTests(unittest.TestCase):
             ],
         )
         self.assertTrue(all(check["passed"] for check in result["checks"]))
-        self.assertEqual(result["checks"][1]["detail"]["shell"], "tui")
-        self.assertEqual(result["checks"][2]["detail"]["providers"], ["qwen", "deepseek", "kimi", "zhipu"])
-
-    def test_missing_textual_skips_tui_bootstrap_without_failing_the_audit(self):
-        from onecode.self_audit import tui_import_is_optional
-
-        missing = ModuleNotFoundError("No module named 'textual'")
-        missing.name = "textual"
-        other = ModuleNotFoundError("No module named 'onecode'")
-        other.name = "onecode"
-        self.assertTrue(tui_import_is_optional(missing))
-        self.assertFalse(tui_import_is_optional(other))
-        self.assertFalse(tui_import_is_optional(RuntimeError("boom")))
+        self.assertEqual(result["checks"][1]["detail"]["providers"], ["qwen", "deepseek", "kimi", "zhipu"])
 
     def test_audit_self_failed_check_stops_dispatch(self):
         def failed_doctor():

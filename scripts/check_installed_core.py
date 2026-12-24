@@ -28,8 +28,7 @@ def main() -> int:
     for path in package.files or ():
         if path.parts[0] != "onecode" or path.suffix != ".py" or path.name in {"__init__.py", "__main__.py"}:
             continue
-        if path.parts[1] != "tui":
-            import_module(".".join(path.with_suffix("").parts))
+        import_module(".".join(path.with_suffix("").parts))
 
     sys.path.append(str(Path(__file__).resolve().parents[1]))
     tests = unittest.defaultTestLoader.loadTestsFromNames([

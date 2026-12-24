@@ -67,6 +67,7 @@ class ShellTimeoutIntegrationTests(unittest.TestCase):
                             "workspace": tmp,
                             "run_id": "shell-timeout-integration",
                             "onecode_mode": "read_task",
+                            "agent_mode": "classic",
                         },
                     }
                 ).encode("utf-8"),

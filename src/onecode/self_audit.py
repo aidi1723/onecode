@@ -38,7 +38,6 @@ def audit_self(
 ) -> dict:
     checks = []
     checks.append(audit_cli_entrypoint())
-    checks.append(audit_tui_bootstrap())
     checks.append(audit_model_provider_matrix())
     checks.append(
         run_command_check(
@@ -85,43 +84,9 @@ def audit_cli_entrypoint() -> dict:
     subcommands = sorted(parser._subparsers._group_actions[0].choices)  # type: ignore
     return audit_check(
         "cli_entrypoint",
-        "audit-self" in subcommands and "tui" in subcommands and "run-model" in subcommands,
+        "audit-self" in subcommands and "serve" in subcommands and "run-model" in subcommands,
         {"shell": "cli", "subcommands": subcommands},
     )
-
-
-def tui_import_is_optional(exc: BaseException) -> bool:
-    return isinstance(exc, ModuleNotFoundError) and (
-        exc.name == "textual" or (isinstance(exc.name, str) and exc.name.startswith("textual."))
-    )
-
-
-def audit_tui_bootstrap() -> dict:
-    try:
-        from onecode.tui.app import OneCodeApp
-
-        app = OneCodeApp()
-        passed = app.workspace is not None and bool(app.model) and app.endpoint is not None
-        detail = {
-            "shell": "tui",
-            "workspace": str(app.workspace),
-            "model": app.model,
-            "provider_kind": app.provider_kind,
-            "endpoint": app.endpoint,
-        }
-    except ModuleNotFoundError as exc:
-        if tui_import_is_optional(exc):
-            return audit_check(
-                "tui_bootstrap",
-                True,
-                {"shell": "tui", "skipped_reason": "textual_not_installed"},
-            )
-        passed = False
-        detail = {"shell": "tui", "error": f"{type(exc).__name__}: {exc}"}
-    except (ImportError, OSError, RuntimeError, AttributeError, TypeError, ValueError) as exc:
-        passed = False
-        detail = {"shell": "tui", "error": f"{type(exc).__name__}: {exc}"}
-    return audit_check("tui_bootstrap", passed, detail)
 
 
 def audit_model_provider_matrix() -> dict:

@@ -16,16 +16,16 @@ if [[ "${ONECODE_VERIFY_OFFLINE:-}" == "1" ]]; then
 fi
 
 echo "install"
-if PYTHONPATH="${REPO_SRC}${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c "import onecode, textual, ruff, mypy, coverage" >/dev/null 2>&1; then
+if PYTHONPATH="${REPO_SRC}${PYTHONPATH:+:$PYTHONPATH}" "$PYTHON_BIN" -c "import onecode, ruff, mypy, coverage" >/dev/null 2>&1; then
   echo "install skipped: onecode and test tools already available"
 elif [[ "${ONECODE_VERIFY_OFFLINE:-}" == "1" ]]; then
-  echo "Offline verification requires onecode, textual, ruff, mypy and coverage in $PYTHON_BIN" >&2
+  echo "Offline verification requires onecode, ruff, mypy and coverage in $PYTHON_BIN" >&2
   exit 1
 else
-  if ! "$PYTHON_BIN" -m pip install -e ".[tui,dev]"; then
+  if ! "$PYTHON_BIN" -m pip install -e ".[dev]"; then
     "$PYTHON_BIN" -m venv "$REPO_ROOT/.venv"
     PYTHON_BIN="$REPO_ROOT/.venv/bin/python"
-    "$PYTHON_BIN" -m pip install -e ".[tui,dev]"
+    "$PYTHON_BIN" -m pip install -e ".[dev]"
   fi
 fi
 

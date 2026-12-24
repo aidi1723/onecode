@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 
 
-LOCAL_INTERFACE_COMMANDS = frozenset({"serve", "shell", "shell-status", "tui"})
+LOCAL_INTERFACE_COMMANDS = frozenset({"serve", "shell", "shell-status"})
 
 
 def register_local_interface_commands(subparsers: argparse._SubParsersAction) -> None:
@@ -54,41 +54,11 @@ def register_local_interface_commands(subparsers: argparse._SubParsersAction) ->
     shell_status_parser.add_argument("--password", default=None)
     shell_status_parser.set_defaults(open_browser=False, show_credentials=True)
 
-    tui_parser = subparsers.add_parser("tui")
-    tui_parser.add_argument("--workspace", default=None)
-    tui_parser.add_argument("--model", default=None)
-    tui_parser.add_argument(
-        "--provider",
-        choices=[
-            "chat",
-            "openai-compatible",
-            "compatible",
-            "qwen",
-            "dashscope",
-            "deepseek",
-            "kimi",
-            "moonshot",
-            "zhipu",
-            "glm",
-        ],
-        default=None,
-    )
-
 
 def dispatch_local_interface_command(
     args: argparse.Namespace,
     parser: argparse.ArgumentParser,
 ) -> int | None:
-    if args.subcommand == "tui":
-        from onecode.tui.app import run_tui
-
-        run_tui(
-            workspace=Path(args.workspace) if args.workspace is not None else None,
-            model=args.model,
-            provider_kind=args.provider,
-        )
-        return 0
-
     if args.subcommand == "serve":
         from onecode.web.api import run_server
 

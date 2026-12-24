@@ -390,7 +390,6 @@ class CliConfigurationCommandTests(unittest.TestCase):
         excluded_kernel_modules = {"model_config.py", "verifier.py"}
         paths = [
             Path("src/onecode/web/api.py"),
-            Path("src/onecode/tui/app.py"),
             Path("src/onecode/cli_commands/read_only.py"),
             Path("src/onecode/cli_commands/local_interfaces.py"),
             *[

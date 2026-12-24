@@ -43,6 +43,7 @@ from onecode.kernel.shell_projection import (
     project_run_to_shell,
     shell_projection_schema,
 )
+from onecode.kernel.state_records import public_state_record
 from onecode.kernel.task_classification import classify_task
 from onecode.kernel.run_id import RunIdConflict, validate_optional_run_id, validate_run_id  # noqa: F401
 from onecode.kernel.wal import global_wal_metrics_summary  # noqa: F401
@@ -199,6 +200,106 @@ def handle_onecode_run_inspect(run_id: str, params: dict[str, Any]) -> tuple[dic
     return payload, 200 if exit_code == 0 else 404
 
 
+_ALLOWED_WEB_AGENT_MODES = frozenset({"classic", "terminal", "phased_terminal"})
+_ALLOWED_WEB_EXECUTION_SCOPES = frozenset({"read_only", "patch_guarded", "full_terminal"})
+
+
+def _resolve_web_agent_mode(metadata: dict[str, Any]) -> str:
+    raw = metadata.get("agent_mode")
+    if isinstance(raw, str) and raw.strip():
+        mode = raw.strip().lower()
+    else:
+        mode = os.environ.get("ONECODE_AGENT_MODE", "").strip().lower() or "terminal"
+    if mode not in _ALLOWED_WEB_AGENT_MODES:
+        raise ValueError(f"unsupported agent_mode: {mode}")
+    return mode
+
+
+def _resolve_web_execution_scope(metadata: dict[str, Any]) -> str:
+    raw = metadata.get("execution_scope")
+    if isinstance(raw, str) and raw.strip():
+        scope = raw.strip().lower()
+    else:
+        scope = os.environ.get("ONECODE_EXECUTION_SCOPE", "").strip().lower() or "full_terminal"
+    if scope not in _ALLOWED_WEB_EXECUTION_SCOPES:
+        raise ValueError(f"unsupported execution_scope: {scope}")
+    return scope
+
+
+def _web_terminal_kwargs(
+    workspace: Path,
+    metadata: dict[str, Any],
+    agent_mode: str,
+) -> dict[str, Any]:
+    scope = _resolve_web_execution_scope(metadata)
+    kwargs: dict[str, Any] = {
+        "agent_mode": agent_mode,
+        "phased": agent_mode == "phased_terminal",
+        "execution_scope": scope,
+        "rollback_on_failure": bool(metadata.get("rollback_on_failure", False)),
+        "sandbox_config": SandboxConfig(workspace=workspace, workspace_read_only=(scope == "read_only")),
+    }
+    raw_max_turns = metadata.get("max_turns")
+    if not isinstance(raw_max_turns, bool) and isinstance(raw_max_turns, (int, str)):
+        try:
+            parsed_turns = int(raw_max_turns)
+        except ValueError:
+            parsed_turns = 0
+        if parsed_turns >= 1:
+            kwargs["max_turns"] = parsed_turns
+    return kwargs
+
+
+def _prepare_web_run_call(
+    task: str,
+    workspace: Path,
+    metadata: dict[str, Any],
+    *,
+    model: str | None = None,
+    run_id: str | None = None,
+    is_resume: bool = False,
+) -> tuple[str | None, dict[str, Any] | None, tuple[dict[str, Any], int] | None]:
+    try:
+        agent_mode = _resolve_web_agent_mode(metadata)
+        terminal_kwargs = _web_terminal_kwargs(workspace, metadata, agent_mode) if agent_mode != "classic" else None
+    except ValueError as exc:
+        err_code = "invalid_execution_scope" if "execution_scope" in str(exc) else "invalid_agent_mode"
+        return None, None, (error_payload(err_code, str(exc)), 400)
+    if terminal_kwargs is not None:
+        return task, terminal_kwargs, None
+    try:
+        prepared = prepare_shell_model_call(task, workspace, run_id=None if is_resume else run_id)
+    except RunIdConflict as exc:
+        return None, None, (error_payload("run_id_already_exists", str(exc)), 409)
+    except (TimeoutError, ModelProviderTimeout):
+        return None, None, (error_payload("model_provider_timeout", "model planning timed out"), 504)
+    except MissingModelApiKey as exc:
+        return None, None, (error_payload("model_configuration_missing", str(exc)), 503)
+    if "stop" in prepared:
+        stopped = prepared["stop"]
+        if not is_resume:
+            return None, None, shell_stop_response(stopped, model or DEFAULT_MODEL_ID)
+        code = {"model_provider_timeout": 504, "model_provider_error": 502}.get(str(stopped.get("reason")))
+        if code is not None:
+            payload = error_payload(str(stopped.get("reason")), "model planning failed before execution")
+            payload["onecode"] = {"mode": "model", "result": stopped}
+            return None, None, (payload, code)
+        return None, None, (_bound("attach_shell_projection")(public_state_record(stopped)), 200)
+    if not is_resume:
+        meta_repairs = metadata.get("max_repair_attempts")
+        if meta_repairs is not None:
+            if str(meta_repairs).lower() == "auto":
+                from onecode.kernel.model_loop import resolve_task_envelope
+
+                prepared["extras"]["max_repair_attempts"] = resolve_task_envelope(workspace).get("turn_budget", 3)
+            else:
+                try:
+                    prepared["extras"]["max_repair_attempts"] = int(meta_repairs)
+                except (ValueError, TypeError):
+                    pass
+    return prepared["task"], {**prepared["extras"], "agent_mode": "classic"}, None
+
+
 def handle_onecode_run_resume(run_id: str, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
     from onecode.kernel.state_records import public_state_record
 
@@ -221,23 +322,12 @@ def handle_onecode_run_resume(run_id: str, body: dict[str, Any]) -> tuple[dict[s
         effective_model = resolve_effective_model_config(os.environ, stored_config)
     except ValueError as exc:
         return error_payload("invalid_model_config", str(exc)), 503
-    try:
-        prepared = prepare_shell_model_call(task, workspace)
-    except (TimeoutError, ModelProviderTimeout):
-        return error_payload("model_provider_timeout", "model planning timed out"), 504
-    except MissingModelApiKey as exc:
-        return error_payload("model_configuration_missing", str(exc)), 503
-    if "stop" in prepared:
-        stopped = prepared["stop"]
-        code = {"model_provider_timeout": 504, "model_provider_error": 502}.get(str(stopped.get("reason")))
-        if code is not None:
-            payload = error_payload(str(stopped.get("reason")), "model planning failed before execution")
-            payload["onecode"] = {"mode": "model", "result": stopped}
-            return payload, code
-        return _bound("attach_shell_projection")(public_state_record(stopped)), 200
+    task_to_run, run_extras, early_response = _prepare_web_run_call(task, workspace, body, is_resume=True)
+    if early_response is not None or task_to_run is None or run_extras is None:
+        return early_response  # type: ignore[return-value]
     try:
         result = _bound("run_model_task")(
-            prepared["task"],
+            task_to_run,
             workspace=workspace,
             run_id=None,
             resume_from_run_id=run_id,
@@ -247,7 +337,7 @@ def handle_onecode_run_resume(run_id: str, body: dict[str, Any]) -> tuple[dict[s
             provider_kind=effective_model.provider,
             endpoint=effective_model.endpoint,
             require_explicit_approval=True,
-            **prepared["extras"],
+            **run_extras,
         )
     except (TimeoutError, ModelProviderTimeout):
         return error_payload("model_provider_timeout", "model request timed out"), 504
@@ -706,6 +796,24 @@ def chat_completion_payload(
     }
 
 
+def _normalize_web_failure_reason(result: dict[str, Any]) -> str | None:
+    failure_reason = result.get("reason")
+    if failure_reason != "provider_error":
+        return str(failure_reason) if isinstance(failure_reason, str) else None
+    provider_failure = result.get("provider_failure")
+    error_text = " ".join(
+        str(value)
+        for value in (
+            result.get("error"),
+            result.get("detail"),
+            provider_failure.get("error_type") if isinstance(provider_failure, dict) else None,
+            provider_failure.get("message") if isinstance(provider_failure, dict) else None,
+        )
+        if value
+    ).lower()
+    return "model_provider_timeout" if ("timed out" in error_text or "timeout" in error_text) else "model_provider_error"
+
+
 def handle_chat_completion(
     body: dict[str, Any],
     on_turn: Callable[[dict[str, Any]], None] | None = None,
@@ -737,6 +845,12 @@ def handle_chat_completion(
         task_mode = classify_task(user_message, explicit_mode=explicit_mode)
     except ValueError as exc:
         return error_payload("invalid_task_mode", str(exc)), 400
+    try:
+        _resolve_web_agent_mode(metadata)
+        _resolve_web_execution_scope(metadata)
+    except ValueError as exc:
+        err_code = "invalid_execution_scope" if "execution_scope" in str(exc) else "invalid_agent_mode"
+        return error_payload(err_code, str(exc)), 400
     try:
         model_timeout_seconds = model_timeout_seconds_from_env()
     except ValueError as exc:
@@ -775,30 +889,19 @@ def handle_chat_completion(
             return error_payload("model_provider_error", str(exc)), 502
         return chat_completion_payload(content, model, {"status": "completed", "run_id": run_id}, "chat"), 200
 
-    try:
-        prepared = prepare_shell_model_call(user_message, workspace, run_id=str(run_id) if run_id else None)
-    except RunIdConflict as exc:
-        return error_payload("run_id_already_exists", str(exc)), 409
-    except (TimeoutError, ModelProviderTimeout):
-        return error_payload("model_provider_timeout", "model planning timed out"), 504
-    except MissingModelApiKey as exc:
-        return error_payload("model_configuration_missing", str(exc)), 503
-    if "stop" in prepared:
-        return shell_stop_response(prepared["stop"], model)
-    meta_repairs = metadata.get("max_repair_attempts")
-    if meta_repairs is not None:
-        if str(meta_repairs).lower() == "auto":
-            from onecode.kernel.model_loop import resolve_task_envelope
-
-            prepared["extras"]["max_repair_attempts"] = resolve_task_envelope(workspace).get("turn_budget", 3)
-        else:
-            try:
-                prepared["extras"]["max_repair_attempts"] = int(meta_repairs)
-            except (ValueError, TypeError):
-                pass
+    task_to_run, run_extras, early_response = _prepare_web_run_call(
+        user_message,
+        workspace,
+        metadata,
+        model=model,
+        run_id=str(run_id) if run_id else None,
+        is_resume=False,
+    )
+    if early_response is not None or task_to_run is None or run_extras is None:
+        return early_response  # type: ignore[return-value]
     try:
         result = _bound("run_model_task")(
-            prepared["task"],
+            task_to_run,
             workspace=workspace,
             run_id=str(run_id) if run_id else None,
             model=execution_model,
@@ -809,14 +912,14 @@ def handle_chat_completion(
             require_explicit_approval=True,
             http_timeout_seconds=model_timeout_seconds,
             on_turn=on_turn,
-            **prepared["extras"],
+            **run_extras,
         )
         failure_statuses = {
             "model_provider_timeout": 504,
             "model_provider_error": 502,
             "invalid_model_plan": 502,
         }
-        failure_reason = result.get("reason")
+        failure_reason = _normalize_web_failure_reason(result)
         if failure_reason in failure_statuses:
             detail = result.get("payload")
             extra = detail.get("detail") if isinstance(detail, dict) else None

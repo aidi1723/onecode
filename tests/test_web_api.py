@@ -643,7 +643,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Fix src/fares.py"}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -679,7 +679,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Fix src/fares.py"}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -704,7 +704,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Write src/one.py and src/two.py."}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -730,7 +730,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Write src/toll.py so fee_cents(2) is 100."}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -767,7 +767,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Fix src/fares.py"}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -802,7 +802,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Write src/tide.py and src/berth.py."}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -837,7 +837,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Fix the coupon list."}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -1142,7 +1142,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "Write src/toll.py"}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 
@@ -1262,7 +1262,7 @@ class OneCodeWebApiTests(unittest.TestCase):
                 {
                     "model": "onecode-agent",
                     "messages": [{"role": "user", "content": "where is the fare constant"}],
-                    "metadata": {"workspace": tmp, "onecode_mode": "change_task"},
+                    "metadata": {"workspace": tmp, "onecode_mode": "change_task", "agent_mode": "classic"},
                 }
             )
 

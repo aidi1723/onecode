@@ -8,8 +8,8 @@
 - **[BENCHMARKS.md](BENCHMARKS.md)** - Offline deterministic suites (`security_benchmark`, `bench_industrial`, `token_projection_benchmark`), live multi-file holdouts (`hard_v1`, `unseen_v2`, `pass^3`), and Docker SWE-bench Lite (`5/5` built-in + `12`-task unseen acceptance)
 - **[RELEASE_CLOSEOUT_v1.5.0.md](RELEASE_CLOSEOUT_v1.5.0.md)** - Phase closing report aligning `v1.1.1`–`v1.5.1` releases, CI runs, verification gates, benchmark tables, and known boundaries
 - **[ARCHITECTURE.md](ARCHITECTURE.md)** - System architecture diagrams, runtime flow, and 64-state transition model
-- **[CLI_REFERENCE.md](CLI_REFERENCE.md)** - Complete CLI reference (`run`, `run-plan`, `run-model`, `inspect`, `list-runs`, `doctor`, `math-audit`, `serve`, `tui`)
-- **[DESIGN.md](../DESIGN.md)** - Interactive TUI and local HTTP API design contracts
+- **[CLI_REFERENCE.md](CLI_REFERENCE.md)** - Complete CLI reference (`run`, `run-plan`, `run-model`, `inspect`, `list-runs`, `doctor`, `math-audit`, `serve`, `shell`)
+- **[DESIGN.md](../DESIGN.md)** - Web Gateway and LibreChat `v0.8.9` shell bridge design contract
 - **[CONTRIBUTING.md](../CONTRIBUTING.md)** - Developer onboarding, kernel change rules, and testing tiers
 - **[CHANGELOG.md](../CHANGELOG.md)** - Public release notes
 - **[RELEASE_CHECKLIST.md](RELEASE_CHECKLIST.md)** - Pre-release verification checklist

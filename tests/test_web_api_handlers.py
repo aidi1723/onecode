@@ -34,7 +34,7 @@ class TestWebApiHandlers(unittest.TestCase):
         from onecode.kernel.run_id import RunIdConflict, reserve_run_id
         from onecode.web.api_handlers import handle_chat_completion
 
-        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}], "metadata": {"run_id": "duplicate"}}
+        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}], "metadata": {"run_id": "duplicate", "agent_mode": "classic"}}
         with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True), patch(
             "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
         ), patch("onecode.web.api.read_model_config", return_value={}):
@@ -55,13 +55,107 @@ class TestWebApiHandlers(unittest.TestCase):
         from onecode.kernel.model_provider import ModelProviderTimeout
         from onecode.web.api_handlers import handle_chat_completion
 
-        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}]}
+        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}], "metadata": {"agent_mode": "classic"}}
         with patch.dict("os.environ", {}, clear=True), patch("onecode.web.api.read_model_config", return_value={}), patch(
             "onecode.web.api_handlers.prepare_shell_model_call", return_value={"task": "repair", "extras": {}},
         ), patch("onecode.web.api.run_model_task", side_effect=ModelProviderTimeout("timeout")):
             payload, code = handle_chat_completion(body)
         self.assertEqual(code, 504)
         self.assertEqual(payload["error"]["type"], "model_provider_timeout")
+
+    def test_chat_completion_defaults_to_terminal_mode_without_classic_rewrite(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        body = {
+            "messages": [{"role": "user", "content": "Fix src/fares.py and run tests"}],
+            "metadata": {"rollback_on_failure": True, "max_turns": 12},
+        }
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api_handlers.prepare_shell_model_call",
+        ) as classic_prep, patch(
+            "onecode.web.api.run_model_task",
+            return_value={"status": "completed", "reason": "agent_finished", "agent_mode": "terminal"},
+        ) as run_model:
+            payload, code = handle_chat_completion(body)
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["onecode"]["result"]["agent_mode"], "terminal")
+        classic_prep.assert_not_called()
+        self.assertEqual(run_model.call_args.args[0], "Fix src/fares.py and run tests")
+        kwargs = run_model.call_args.kwargs
+        self.assertEqual(kwargs["agent_mode"], "terminal")
+        self.assertFalse(kwargs["phased"])
+        self.assertEqual(kwargs["execution_scope"], "full_terminal")
+        self.assertTrue(kwargs["rollback_on_failure"])
+        self.assertEqual(kwargs["max_turns"], 12)
+        self.assertTrue(kwargs["require_explicit_approval"])
+
+    def test_chat_completion_maps_terminal_provider_error_and_timeout(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        cases = (
+            (
+                {"status": "halted", "reason": "provider_error", "detail": "model request timed out"},
+                504,
+                "model_provider_timeout",
+            ),
+            (
+                {"status": "halted", "reason": "provider_error", "detail": "HTTP 502 bad gateway"},
+                502,
+                "model_provider_error",
+            ),
+        )
+        for result, expected_code, expected_type in cases:
+            with self.subTest(expected_type=expected_type), tempfile.TemporaryDirectory() as tmp, patch.dict(
+                "os.environ", {}, clear=True,
+            ), patch(
+                "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+            ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+                "onecode.web.api.run_model_task", return_value=result,
+            ):
+                payload, code = handle_chat_completion(
+                    {
+                        "messages": [{"role": "user", "content": "Fix src/fares.py"}],
+                        "metadata": {"onecode_mode": "change_task"},
+                    }
+                )
+            self.assertEqual(code, expected_code)
+            self.assertEqual(payload["error"]["type"], expected_type)
+
+    def test_chat_completion_rejects_invalid_agent_mode_and_execution_scope(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}):
+            payload, code = handle_chat_completion(
+                {"messages": [{"role": "user", "content": "Fix src/a.py"}], "metadata": {"agent_mode": "bogus"}}
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(payload["error"]["type"], "invalid_agent_mode")
+            payload, code = handle_chat_completion(
+                {"messages": [{"role": "user", "content": "Fix src/a.py"}], "metadata": {"execution_scope": "root"}}
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(payload["error"]["type"], "invalid_execution_scope")
+
+    def test_resume_defaults_to_terminal_mode(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {}, clear=True), patch(
+            "onecode.web.api.workspace_from_value", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api_handlers.prepare_shell_model_call",
+        ) as classic_prep, patch(
+            "onecode.web.api.run_model_task",
+            return_value={"status": "completed", "reason": "agent_finished", "agent_mode": "terminal"},
+        ) as run_model:
+            _, code = handle_onecode_run_resume("run-1", {"workspace": tmp, "execution_scope": "read_only"})
+        self.assertEqual(code, 200)
+        classic_prep.assert_not_called()
+        self.assertEqual(run_model.call_args.kwargs["agent_mode"], "terminal")
+        self.assertEqual(run_model.call_args.kwargs["execution_scope"], "read_only")
+        self.assertTrue(run_model.call_args.kwargs["sandbox_config"].workspace_read_only)
+        self.assertTrue(run_model.call_args.kwargs["require_explicit_approval"])
 
     def test_stream_timeout_raised_by_task_after_first_turn(self):
         from onecode.web.api_handlers import stream_chat_completion
@@ -70,7 +164,7 @@ class TestWebApiHandlers(unittest.TestCase):
             on_turn({"turn_index": 1, "action": {"action_type": "read_file"}})
             raise TimeoutError("timeout")
 
-        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}]}
+        body = {"messages": [{"role": "user", "content": "修复 src/app.py"}], "metadata": {"agent_mode": "classic"}}
         chunks = []
         with patch.dict("os.environ", {}, clear=True), patch("onecode.web.api.read_model_config", return_value={}), patch(
             "onecode.web.api_handlers.prepare_shell_model_call", return_value={"task": "repair", "extras": {}},

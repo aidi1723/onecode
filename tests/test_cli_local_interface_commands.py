@@ -19,7 +19,7 @@ from onecode.cli_commands.local_interfaces import (
 )
 
 
-TARGET_COMMANDS = ("serve", "shell", "shell-status", "tui")
+TARGET_COMMANDS = ("serve", "shell", "shell-status")
 
 
 def parser_contract(parser):
@@ -54,7 +54,7 @@ class CliLocalInterfaceCommandTests(unittest.TestCase):
     def test_local_interface_command_set_is_explicit(self):
         self.assertEqual(
             LOCAL_INTERFACE_COMMANDS,
-            frozenset({"serve", "shell", "shell-status", "tui"}),
+            frozenset({"serve", "shell", "shell-status"}),
         )
 
     def test_existing_local_interface_parser_contract_is_frozen(self):
@@ -80,24 +80,6 @@ class CliLocalInterfaceCommandTests(unittest.TestCase):
         self.assertEqual(
             contract["shell-status"]["defaults"],
             {"open_browser": False, "show_credentials": True},
-        )
-
-        self.assertEqual(contract["tui"]["description"], None)
-        self.assertEqual(contract["tui"]["defaults"], {})
-        self.assertEqual(
-            contract["tui"]["actions"][2]["choices"],
-            [
-                "chat",
-                "openai-compatible",
-                "compatible",
-                "qwen",
-                "dashscope",
-                "deepseek",
-                "kimi",
-                "moonshot",
-                "zhipu",
-                "glm",
-            ],
         )
 
     def test_dispatch_returns_none_for_unhandled_command(self):
@@ -182,28 +164,6 @@ class CliLocalInterfaceCommandTests(unittest.TestCase):
             {"status": "down", "config": {"workspace": "/tmp/work"}},
         )
 
-    def test_tui_dispatch_converts_workspace_and_preserves_arguments(self):
-        tui_package = types.ModuleType("onecode.tui")
-        tui_package.__path__ = []
-        tui_app = types.ModuleType("onecode.tui.app")
-        calls = []
-
-        def run_tui(*, workspace, model, provider_kind):
-            calls.append((workspace, model, provider_kind))
-
-        tui_app.run_tui = run_tui
-        args = argparse.Namespace(
-            subcommand="tui",
-            workspace="/tmp/work",
-            model="local-model",
-            provider="qwen",
-        )
-        with patch.dict(sys.modules, {"onecode.tui": tui_package, "onecode.tui.app": tui_app}):
-            exit_code = dispatch_local_interface_command(args, argparse.ArgumentParser())
-
-        self.assertEqual(exit_code, 0)
-        self.assertEqual(calls, [(Path("/tmp/work"), "local-model", "qwen")])
-
     def test_adapter_import_does_not_eagerly_load_interface_modules(self):
         completed = subprocess.run(
             [
@@ -213,7 +173,7 @@ class CliLocalInterfaceCommandTests(unittest.TestCase):
                     "import json,sys; "
                     "import onecode.cli_commands.local_interfaces; "
                     "print(json.dumps([name for name in "
-                    "('onecode.web.api','onecode.tui.app','onecode.shell_launcher') "
+                    "('onecode.web.api','onecode.shell_launcher') "
                     "if name in sys.modules]))"
                 ),
             ],
@@ -240,7 +200,6 @@ class CliLocalInterfaceCommandTests(unittest.TestCase):
     def test_runtime_layers_do_not_reverse_depend_on_local_interface_adapter(self):
         paths = [
             Path("src/onecode/web/api.py"),
-            Path("src/onecode/tui/app.py"),
             Path("src/onecode/shell_launcher.py"),
             *Path("src/onecode/kernel").glob("*.py"),
         ]

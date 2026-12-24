@@ -8,12 +8,12 @@ import zipfile
 
 
 REQUIRED_ASSETS = {
-    "onecode/tui/styles.tcss",
     "onecode/cli.py",
     "onecode/contracts/shell_projection_v4_schema.json",
     "onecode/contracts/shell_projection_v4_cases.json",
 }
 FORBIDDEN_PREFIXES = (
+    "onecode/tui/",
     "onecode/cli_" + "training",
     "onecode/cli_commands/experimental",
     "onecode/experimental/",

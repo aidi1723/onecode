@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.5.1`）
+### 自托管受控自主编码智能体内核（`v1.6.0`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.5.1)                                      |
+|                                        OneCode Kernel (v1.6.0)                                      |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -87,8 +87,8 @@ OneCode 定位于**自托管受控工程预览级（Bounded Preview）开发与�
   Zero third-party kernel dependencies suit compact edge servers (e.g., Intel N100 class), while native SSE chunked streaming (`ONECODE_STREAM_CHAT=1`) and full-jitter exponential backoff mitigate gateway 524 timeouts and transient link jitter.  
   纯 Python 核心零第三方运行时依赖，适应轻量工控节点；原生 SSE 流式引擎与全抖动指数退避有效抵御跨网关 524 超时与链路抖动。
 - **Internal Workbench & Web Shell Backend / 企业内部平台与前端工作台执行后端**：  
-  Embeddable via `onecode serve` (OpenAI-compatible bridge with constant-time token auth for LibreChat / Open-WebUI) or `onecode tui`.  
-  可通过 `onecode serve`（恒定时间 Token 鉴权的 OpenAI 兼容网关）或 `onecode tui` 接入企业现有研发门户与自动化流水线。
+  Embeddable via `onecode serve` (OpenAI-compatible bridge with constant-time token auth, defaulting to `agent_mode=terminal`) and `onecode shell` (LibreChat `v0.8.9`).  
+  可通过 `onecode serve`（恒定时间 Token 鉴权的 OpenAI 兼容网关，默认启用 `agent_mode=terminal`）与 `onecode shell`（直连外部 LibreChat `v0.8.9`）接入企业现有研发门户与自动化流水线。
 
 ### Under Active Development (Roadmap) / 后续陆续完善与演进方向
 - **Unassisted Single-Shot Refactoring Across Large Multi-Module Systems / 超大型跨模块系统的无提示端到端自主通关**：  
@@ -205,7 +205,7 @@ $$\text{Delivery}(R) \iff \text{AssetsComplete}(R) \land \big(\text{ExitCode}(\t
 ## Quick Start / 快速上手
 
 ### 1. Installation / 从源码安装（包名：`onecode-kernel`）
-The core kernel has no runtime third-party dependency. Textual is an optional TUI dependency. Its distribution package is named **`onecode-kernel`** (with CLI binary `onecode` and Python import namespace `onecode`) to avoid colliding with the unrelated `DeepLime/onecode` package on PyPI.
+The core kernel has no runtime third-party dependency. Its distribution package is named **`onecode-kernel`** (with CLI binary `onecode` and Python import namespace `onecode`) to avoid colliding with the unrelated `DeepLime/onecode` package on PyPI.
 
 > **PyPI Warning / 包名与冲突规避**：The package `onecode` on PyPI belongs to an unrelated third-party project (`DeepLime`). This distribution declares `name = "onecode-kernel"` in `pyproject.toml`; **never run `pip install onecode`**. Always install from this repository:
 > PyPI 上的 `onecode` 已被无关第三方项目占用，因此本仓库发布包名为 **`onecode-kernel`**（CLI 命令与 Python 导入名仍为 `onecode`），**请勿执行 `pip install onecode`**，请从源码目录安装：
@@ -214,8 +214,8 @@ The core kernel has no runtime third-party dependency. Textual is an optional TU
 # Core control kernel & CLI (dist: onecode-kernel, zero runtime deps) / 安装核心内核与命令行工具
 pip install -e .
 
-# Optional interactive terminal UI / 安装可选 Textual TUI
-pip install -e '.[tui]'
+# Development & verification tools / 安装开发与验证依赖
+pip install -e '.[dev]'
 ```
 
 For a core-only installation use `pip install .` or the `onecode-kernel` wheel.
@@ -254,16 +254,16 @@ PYTHONPATH=src python3 -m onecode math-audit
 
 ## Production Modes & CLI / 生产模式与核心命令
 
-### 1. Interactive TUI & Local OpenAI-Compatible Server / 交互式终端与本地网关
+### 1. Local OpenAI-Compatible Server & LibreChat Shell / 本地兼容网关与 LibreChat 外壳
 ```bash
-# Launch keyboard-driven Textual TUI / 启动交互式 TUI
-onecode tui
-
-# Launch loopback OpenAI-compatible HTTP gateway / 启动本地兼容网关 (/health, /v1/models, /v1/chat/completions)
+# Launch loopback OpenAI-compatible HTTP gateway (default agent_mode=terminal) / 启动本地兼容网关 (/health, /v1/models, /v1/chat/completions)
 ONECODE_API_TOKEN=<local-token> python3 -m onecode serve --host 127.0.0.1 --port 19080
+
+# Launch external LibreChat v0.8.9 web shell (requires ONECODE_LIBRECHAT_DIR or ../onecode-librechat) / 启动外部 LibreChat v0.8.9
+onecode shell --workspace ./my-project
 ```
-TUI sessions persist transcripts to `.onecode/tui-transcript.txt` and last output to `.onecode/tui-last-output.txt` (export via `/export` or `/export-last`). The HTTP gateway enforces constant-time bearer-token authentication.  
-TUI 自动将对话转录写入 `.onecode/tui-transcript.txt` 与 `.onecode/tui-last-output.txt`（支持 `/export`、`/export-last` 导出）；本地网关支持直接接入 LibreChat / Open-WebUI，采用恒定时间 Token 鉴权。
+The self-built Textual TUI was removed in `v1.6.0`; headless SSH workflows use CLI (`onecode run-model`, `onecode run`, `onecode inspect`), while interactive chat runs through the external **LibreChat `v0.8.9`** shell (`librechat.onecode.yaml` `version: 1.3.19`) over `onecode serve` with constant-time bearer-token authentication and SSE `terminal_step` streaming (`ONECODE_STREAM_CHAT=1`).  
+自研 Textual TUI 已于 `v1.6.0` 剥离：无界面 SSH 场景直接使用 CLI（`onecode run-model` / `run` / `inspect`），交互式对话界面统一由外部 **LibreChat `v0.8.9`** 壳（`librechat.onecode.yaml` `version: 1.3.19`）经 `onecode serve` 接入，默认启用 `agent_mode=terminal`、恒定时间 Token 鉴权与 SSE `terminal_step` 流式输出（`ONECODE_STREAM_CHAT=1`）。
 
 ### 2. Verifier Policy, Bounded Runs & Ledger Audit / 策略门禁、断点续传与账本审计
 ```bash
@@ -300,7 +300,7 @@ After initialization, `run-plan --verifier` reads the workspace default policy a
 | `onecode list-runs` | List workspace run history / 列出工作区运行记录 |
 | `onecode doctor` / `math-audit` | Runtime boundary checks & automaton invariants / 环境自检与数学审计 |
 | `onecode config` / `approvals` | Model presets & human approval queue / 模型配置与人工审批队列 |
-| `onecode tui` / `serve` | Terminal UI or local OpenAI-compatible HTTP bridge / 终端界面或本地网关 |
+| `onecode serve` / `shell` | Local OpenAI-compatible HTTP bridge (`terminal` mode) or LibreChat `v0.8.9` launcher / 本地网关或外部 LibreChat 启动器 |
 
 Full options & environment variables: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md) · Documentation index: [docs/INDEX.md](docs/INDEX.md)  
 完整参数与环境变量见 [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE.md)，文档总索引见 [docs/INDEX.md](docs/INDEX.md)。

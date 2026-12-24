@@ -28,9 +28,9 @@ class SourceQualityTests(unittest.TestCase):
             text = Path(script_path).read_text(encoding="utf-8")
             self.assertIn("check_source_quality.py", text)
 
-    def test_web_and_tui_do_not_depend_on_cli_services(self):
+    def test_web_does_not_depend_on_cli_services(self):
         forbidden = "from onecode.cli import"
-        for path in ["src/onecode/web/api.py", "src/onecode/tui/app.py"]:
+        for path in ["src/onecode/web/api.py"]:
             text = Path(path).read_text(encoding="utf-8")
             self.assertNotIn(forbidden, text)
 

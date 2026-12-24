@@ -10,7 +10,7 @@ Thank you for considering contributing to OneCode! This guide will help you get 
    cd onecode
    python3 -m venv .venv
    source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-   pip install -e ".[tui,dev]"
+   pip install -e ".[dev]"
    ```
 
 2. **Verify your setup**:

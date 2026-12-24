@@ -30,8 +30,8 @@ DEFAULT_LOCAL_PASSWORD = "OneCode123!"
 DEFAULT_ONECODE_PORT = 19080
 DEFAULT_LIBRECHAT_PORT = 14080
 DEFAULT_MONGO_PORT = 39017
-EXPECTED_LIBRECHAT_VERSION = "v0.8.8"
-EXPECTED_LIBRECHAT_COMMIT = "e8f3be08623663d4ad7f7241e693c94469b63bb0"
+EXPECTED_LIBRECHAT_VERSION = "v0.8.9"
+EXPECTED_LIBRECHAT_COMMIT = "d4e85d2205c78413ee27d631d7e3b7313556f21d"
 DEFAULT_SERVICE_LOG_MAX_BYTES = 2_000_000
 
 
@@ -124,7 +124,7 @@ def build_runtime_config(config: ShellLaunchConfig) -> Path:
     path.write_text(
         "\n".join(
             [
-                "version: 1.3.11",
+                "version: 1.3.19",
                 "cache: true",
                 "",
                 "interface:",
@@ -179,6 +179,8 @@ def build_onecode_env(config: ShellLaunchConfig, base_env: Mapping[str, str] | N
     env["ONECODE_WORKSPACE_ROOT"] = str(config.workspace_root)
     env["ONECODE_ALLOWED_WORKSPACE_ROOTS"] = str(config.workspace_root)
     env["ONECODE_MODEL_TIMEOUT_SECONDS"] = str(config.model_timeout_seconds)
+    env.setdefault("ONECODE_AGENT_MODE", "terminal")
+    env.setdefault("ONECODE_STREAM_CHAT", "1")
     env.update(canonical_model_environment(env))
     return env
 
@@ -273,7 +275,7 @@ def librechat_provenance(config: ShellLaunchConfig) -> dict[str, object]:
         check=False,
     )
     if ancestor.returncode != 0:
-        raise RuntimeError("LibreChat v0.8.8 is not an ancestor of the shell HEAD")
+        raise RuntimeError(f"LibreChat {EXPECTED_LIBRECHAT_VERSION} is not an ancestor of the shell HEAD")
     return {
         "version": version,
         "directory": str(config.librechat_dir),

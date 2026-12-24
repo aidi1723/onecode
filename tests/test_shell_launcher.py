@@ -144,6 +144,7 @@ class ShellLauncherConfigTests(unittest.TestCase):
                 shell_config(runtime_state_root=Path(tmp) / "state")
             )
             text = path.read_text(encoding="utf-8")
+        self.assertIn("version: 1.3.19", text)
         self.assertIn("maxRetries: 0", text)
         self.assertIn("summarize: false", text)
         self.assertIn("agents:\n    use: false", text)
@@ -155,27 +156,28 @@ class ShellLauncherConfigTests(unittest.TestCase):
 
     def test_model_timeout_cli_reaches_onecode_environment(self):
         config = shell_config(model_timeout_seconds=12.5)
+        env = build_onecode_env(config, {})
 
-        self.assertEqual(
-            build_onecode_env(config, {})["ONECODE_MODEL_TIMEOUT_SECONDS"], "12.5"
-        )
+        self.assertEqual(env["ONECODE_MODEL_TIMEOUT_SECONDS"], "12.5")
+        self.assertEqual(env["ONECODE_AGENT_MODE"], "terminal")
+        self.assertEqual(env["ONECODE_STREAM_CHAT"], "1")
 
     def test_provenance_rejects_the_previous_shell_version(self):
         with tempfile.TemporaryDirectory() as tmp:
             librechat_dir = Path(tmp) / "librechat"
             librechat_dir.mkdir()
             (librechat_dir / "package.json").write_text(
-                json.dumps({"version": "v0.8.7"}), encoding="utf-8"
+                json.dumps({"version": "v0.8.8"}), encoding="utf-8"
             )
-            with self.assertRaisesRegex(RuntimeError, "v0.8.8"):
+            with self.assertRaisesRegex(RuntimeError, "v0.8.9"):
                 librechat_provenance(shell_config(librechat_dir=librechat_dir))
 
-    def test_provenance_requires_v087_as_an_ancestor(self):
+    def test_provenance_requires_v089_as_an_ancestor(self):
         with tempfile.TemporaryDirectory() as tmp:
             librechat_dir = Path(tmp) / "librechat"
             librechat_dir.mkdir()
             (librechat_dir / "package.json").write_text(
-                json.dumps({"version": "v0.8.8"}), encoding="utf-8"
+                json.dumps({"version": "v0.8.9"}), encoding="utf-8"
             )
             config = shell_config(librechat_dir=librechat_dir)
             with patch("onecode.shell_launcher.subprocess.run") as run:

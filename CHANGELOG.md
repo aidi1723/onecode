@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.6.0] - 2026-12-24
+
+### Changed
+- **LibreChat `v0.8.9` Bridge Fusion**: Upgraded `src/onecode/shell_launcher.py` from `LibreChat v0.8.8` (`e8f3be0862...`, config `version: 1.3.11`) to **`v0.8.9`** (`d4e85d2205c78413ee27d631d7e3b7313556f21d`, config `version: 1.3.19`) and defaulted `build_onecode_env()` to `ONECODE_AGENT_MODE=terminal` and `ONECODE_STREAM_CHAT=1`.
+- **Web API Default `terminal` Mode**: Switched `/v1/chat/completions` and run-resume handlers in `src/onecode/web/api_handlers.py` from implicit `"classic"` JSON-plan rewriting to `"terminal"` mode by default (supporting explicit `"classic"` / `"phased_terminal"` overrides, `execution_scope`, `rollback_on_failure`, and `max_turns` while keeping `require_explicit_approval=True`). Invalid `agent_mode` / `execution_scope` values return `400`.
+
+### Removed
+- **Retired Self-Built Textual TUI (Breaking)**: Removed `src/onecode/tui/`, `requirements-tui.txt`, the `[tui]` optional extra and `"onecode.tui"` package data in `pyproject.toml`, the `onecode tui` CLI subcommand, `audit_tui_bootstrap` in `src/onecode/self_audit.py`, and TUI tests. Added `"onecode/tui/"` to `FORBIDDEN_PREFIXES` in `scripts/check_wheel_assets.py`. Headless SSH workflows use CLI (`onecode run-model` / `run` / `inspect`); interactive web chat runs via external LibreChat `v0.8.9`.
+
 ## [1.5.1] - 2026-12-23
 
 ### Fixed

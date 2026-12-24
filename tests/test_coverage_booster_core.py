@@ -333,7 +333,7 @@ class ShellLauncherTests(unittest.TestCase):
             root = Path(tmp)
             cfg = self._config(root)
             (cfg.librechat_dir).mkdir(parents=True)
-            (cfg.librechat_dir / "package.json").write_text('{"version": "v0.8.8"}', encoding="utf-8")
+            (cfg.librechat_dir / "package.json").write_text('{"version": "v0.8.9"}', encoding="utf-8")
             with mock.patch(
                 "subprocess.run",
                 side_effect=[

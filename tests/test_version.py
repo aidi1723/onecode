@@ -9,11 +9,9 @@ class VersionTests(unittest.TestCase):
         from onecode.web.api import OneCodeRequestHandler
 
         project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
-        tui_source = Path("src/onecode/tui/app.py").read_text(encoding="utf-8")
 
-        self.assertEqual(project["project"]["version"], "1.5.1")
-        self.assertEqual(__version__, "1.5.1")
-        self.assertIn("APP_VERSION = __version__", tui_source)
+        self.assertEqual(project["project"]["version"], "1.6.0")
+        self.assertEqual(__version__, "1.6.0")
         self.assertEqual(OneCodeRequestHandler.server_version, "OneCodeHTTP/1.0")
 
 

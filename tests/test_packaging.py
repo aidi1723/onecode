@@ -20,23 +20,20 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(data["project"]["requires-python"], ">=3.11")
         self.assertEqual(data["project"]["scripts"], {"onecode": "onecode.cli:main"})
 
-    def test_tui_dependency_is_optional_and_version_aligned(self) -> None:
+    def test_kernel_has_no_runtime_or_tui_dependencies(self) -> None:
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-        requirements = (REPO_ROOT / "requirements-tui.txt").read_text(encoding="utf-8")
 
         self.assertEqual(data["project"].get("dependencies", []), [])
-        self.assertEqual(data["project"]["optional-dependencies"]["tui"], ["textual==8.2.7"])
-        self.assertIn("textual==8.2.7", requirements)
+        self.assertNotIn("tui", data["project"].get("optional-dependencies", {}))
+        self.assertFalse((REPO_ROOT / "requirements-tui.txt").exists())
 
-    def test_tui_styles_are_declared_as_package_data(self) -> None:
+    def test_package_data_contains_contracts_only(self) -> None:
         data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
 
-        self.assertTrue((REPO_ROOT / "src/onecode/tui/styles.tcss").exists())
-        self.assertEqual(
-            data["tool"]["setuptools"]["package-data"]["onecode.tui"],
-            ["styles.tcss"],
-        )
+        self.assertFalse((REPO_ROOT / "src/onecode/tui").exists())
+        self.assertNotIn("onecode.tui", data["tool"]["setuptools"]["package-data"])
         self.assertNotIn("onecode.web", data["tool"]["setuptools"]["package-data"])
+        self.assertEqual(data["tool"]["setuptools"]["package-data"]["onecode.contracts"], ["*.json"])
 
     def test_ci_verifies_the_installed_core_wheel(self) -> None:
         workflow = (REPO_ROOT / ".github/workflows/verify.yml").read_text(encoding="utf-8")
@@ -47,7 +44,6 @@ class PackagingTests(unittest.TestCase):
     def _write_test_wheel(self, directory: str, extra_file: str | None = None, scripts: str = "onecode = onecode.cli:main") -> None:
         wheel = Path(directory) / "onecode_kernel-0.1.0-py3-none-any.whl"
         with zipfile.ZipFile(wheel, "w") as archive:
-            archive.writestr("onecode/tui/styles.tcss", "Screen {}\n")
             archive.writestr("onecode/cli.py", "")
             archive.writestr("onecode/contracts/shell_projection_v4_schema.json", "{}")
             archive.writestr("onecode/contracts/shell_projection_v4_cases.json", "[]")
@@ -55,14 +51,15 @@ class PackagingTests(unittest.TestCase):
             if extra_file:
                 archive.writestr(extra_file, "")
 
-    def test_wheel_asset_checker_requires_tui_styles(self) -> None:
+    def test_wheel_asset_checker_accepts_core_contracts(self) -> None:
         with TemporaryDirectory() as tmp:
             self._write_test_wheel(tmp)
             with redirect_stdout(StringIO()):
                 self.assertEqual(check_wheel_assets([tmp]), 0)
 
-    def test_core_wheel_rejects_gateway_training_and_legacy_modules(self) -> None:
+    def test_core_wheel_rejects_tui_gateway_training_and_legacy_modules(self) -> None:
         forbidden_paths = (
+            "tui/app.py",
             "web/gateway_console.html",
             "kernel/gateway_engine.py",
             "kernel/training/core.py",
@@ -90,11 +87,11 @@ class PackagingTests(unittest.TestCase):
             self.assertEqual(check_wheel_assets([tmp]), 1)
             self.assertIn("onecode-training", errors.getvalue())
 
-    def test_wheel_asset_checker_rejects_missing_tui_styles(self) -> None:
+    def test_wheel_asset_checker_rejects_missing_required_assets(self) -> None:
         with TemporaryDirectory() as tmp:
             wheel = Path(tmp) / "onecode_kernel-0.1.0-py3-none-any.whl"
             with zipfile.ZipFile(wheel, "w") as archive:
-                archive.writestr("onecode/tui/app.py", "")
+                archive.writestr("onecode/web/api.py", "")
 
             with redirect_stderr(StringIO()):
                 self.assertEqual(check_wheel_assets([tmp]), 1)

@@ -7,12 +7,11 @@ This document provides visual architecture diagrams for the standalone OneCode A
 ```mermaid
 graph TB
     User[User / Client] --> CLI[CLI Commands]
-    User --> WebAPI[Web API :19080]
-    User --> TUI[Textual TUI]
+    User --> LibreChat[LibreChat v0.8.9 Shell]
+    LibreChat --> WebAPI[Web API :19080]
 
     CLI --> Runner[Runner / Orchestrator]
     WebAPI --> Runner
-    TUI --> Runner
 
     Runner --> StateKernel[64-State Policy Kernel]
     Runner --> PathGuard[Path Guard]
@@ -210,7 +209,7 @@ graph TB
     subgraph "CLI & Interfaces"
         CLI[cli.py / cli_commands/]
         Web[web/api.py]
-        TUI[tui/app.py]
+        Shell[shell_launcher.py -> LibreChat v0.8.9]
     end
 
     subgraph "Core Kernel (src/onecode/kernel/)"
@@ -231,7 +230,7 @@ graph TB
 
     CLI --> Runner
     Web --> Runner
-    TUI --> Runner
+    Shell --> Web
 
     Runner --> Policy
     Runner --> Guard

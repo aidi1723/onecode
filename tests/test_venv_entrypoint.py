@@ -21,14 +21,14 @@ class VenvEntrypointTests(unittest.TestCase):
 
         self.assertTrue(command.exists())
         completed = subprocess.run(
-            [str(command), "tui", "--help"],
+            [str(command), "serve", "--help"],
             env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
             text=True,
             capture_output=True,
             check=True,
         )
 
-        self.assertIn("usage: onecode tui", completed.stdout)
+        self.assertIn("usage: onecode serve", completed.stdout)
 
     def test_global_onecode_command_points_to_project_entrypoint(self):
         command_path = os.environ.get("ONECODE_GLOBAL_COMMAND")
@@ -38,14 +38,14 @@ class VenvEntrypointTests(unittest.TestCase):
 
         self.assertTrue(command.exists())
         completed = subprocess.run(
-            [str(command), "tui", "--help"],
+            [str(command), "serve", "--help"],
             env={key: value for key, value in os.environ.items() if key != "PYTHONPATH"},
             text=True,
             capture_output=True,
             check=True,
         )
 
-        self.assertIn("usage: onecode tui", completed.stdout)
+        self.assertIn("usage: onecode serve", completed.stdout)
 
 
 if __name__ == "__main__":
