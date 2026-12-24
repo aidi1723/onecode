@@ -119,8 +119,8 @@ and symlink components do not satisfy it.
 
 - `onecode config {show,set-model,discover-models}`: View active configuration hierarchies or configure default model endpoints.
 - `onecode approvals`: Manage pending human-in-the-loop approval requests.
-- `onecode serve [--host 127.0.0.1] [--port 19080]`: Serve the OneCode Agent OpenAI-compatible HTTP API with `ONECODE_API_TOKEN` authentication (`/` API summary, `/health`, `/v1/models`, `/v1/chat/completions`, defaulting to `agent_mode=terminal` and streaming `terminal_step` SSE events).
-- `onecode shell` & `onecode shell-status`: Manage external **LibreChat `v0.8.9`** web shell integration (`librechat.onecode.yaml` `version: 1.3.19`, `ONECODE_AGENT_MODE=terminal`, `ONECODE_STREAM_CHAT=1`) when `ONECODE_LIBRECHAT_DIR` or an adjacent checkout is configured.
+- `onecode serve [--host 127.0.0.1] [--port 19080]`: Serve the OneCode Agent OpenAI-compatible HTTP API with `ONECODE_API_TOKEN` authentication (`/` API summary, `/health`, `/v1/models`, `/v1/chat/completions`, defaulting to `agent_mode=terminal`, standard OpenAI `data:` SSE streaming, `read_task -> read_only`, multi-turn context carryover, title-prompt guard, and offline `/help`, `/status`, `/runs`, `/inspect`, `/doctor` slash commands).
+- `onecode shell` & `onecode shell-status`: Manage external **LibreChat `v0.8.9`** web shell integration (`librechat.onecode.yaml` `version: 1.3.19`, `titleConvo: false`, `ONECODE_AGENT_MODE=terminal`, `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, `ONECODE_ROLLBACK_ON_FAILURE=1`, `ONECODE_STREAM_CHAT=1`) when `ONECODE_LIBRECHAT_DIR` or an adjacent checkout is configured.
 - `onecode shell-schema`: Print the public structured `shell_projection` contract schema.
 - `onecode mcp --config --target {claude,cursor,goose}`: Generate MCP client configuration snippets.
 
@@ -130,6 +130,9 @@ and symlink components do not satisfy it.
 | :--- | :--- |
 | `ONECODE_API_KEY` | Primary API key for `run-model` providers |
 | `ONECODE_AGENT_MODE` | Default agent mode for CLI and Web API (`terminal`, `phased_terminal`, `classic`; Web API defaults to `terminal`) |
+| `ONECODE_APPROVAL_MODE` | Approval mode for Web/kernel runs (`strict` default on bare `onecode serve`; `scoped_auto` default in `onecode shell`) |
+| `ONECODE_EXECUTION_SCOPE` | Execution scope (`read_only`, `patch_guarded`, `full_terminal`; `onecode shell` defaults to `patch_guarded`, and `read_task` always tightens to `read_only`) |
+| `ONECODE_ROLLBACK_ON_FAILURE` | Set to `1` to automatically roll back modified workspace files on halted/blocked runs (`1` by default in `onecode shell`) |
 | `ONECODE_STREAM_CHAT=1` | Enable native SSE streaming to prevent upstream gateway origin timeouts (e.g. HTTP 524) |
 | `ONECODE_API_TOKEN` | Bearer token required by `onecode serve` |
 | `ONECODE_RUN_COMMAND_SANDBOX` | Sandbox policy for shell commands (`auto`, `docker`, `host`) |

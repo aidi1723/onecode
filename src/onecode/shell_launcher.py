@@ -154,8 +154,7 @@ def build_runtime_config(config: ShellLaunchConfig) -> Path:
                 "      models:",
                 "        default: ['onecode-agent']",
                 "        fetch: false",
-                "      titleConvo: true",
-                "      titleModel: 'onecode-agent'",
+                "      titleConvo: false",
                 "      summarize: false",
                 "      modelDisplayLabel: 'OneCode'",
                 "      dropParams: ['stop', 'user', 'frequency_penalty', 'presence_penalty']",
@@ -180,6 +179,9 @@ def build_onecode_env(config: ShellLaunchConfig, base_env: Mapping[str, str] | N
     env["ONECODE_ALLOWED_WORKSPACE_ROOTS"] = str(config.workspace_root)
     env["ONECODE_MODEL_TIMEOUT_SECONDS"] = str(config.model_timeout_seconds)
     env.setdefault("ONECODE_AGENT_MODE", "terminal")
+    env.setdefault("ONECODE_APPROVAL_MODE", "scoped_auto")
+    env.setdefault("ONECODE_EXECUTION_SCOPE", "patch_guarded")
+    env.setdefault("ONECODE_ROLLBACK_ON_FAILURE", "1")
     env.setdefault("ONECODE_STREAM_CHAT", "1")
     env.update(canonical_model_environment(env))
     return env

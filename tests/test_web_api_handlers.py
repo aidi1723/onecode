@@ -173,7 +173,12 @@ class TestWebApiHandlers(unittest.TestCase):
         self.assertEqual(code, 504)
         self.assertEqual(payload["error"]["type"], "model_provider_timeout")
         self.assertEqual(len(chunks), 3)
-        self.assertIn(b"event: error", chunks[1])
+        self.assertTrue(chunks[0].startswith(b"data: "))
+        self.assertNotIn(b"event: ", chunks[0])
+        self.assertTrue(chunks[1].startswith(b"data: "))
+        self.assertNotIn(b"event: ", chunks[1])
+        self.assertIn(b'"error"', chunks[1])
+        self.assertIn(b'"status": 504', chunks[1])
         self.assertEqual(chunks[-1], b"data: [DONE]\n\n")
 
     def test_chat_timeout_before_streaming_returns_structured_error(self):
@@ -205,10 +210,227 @@ class TestWebApiHandlers(unittest.TestCase):
         self.assertEqual(code, 504)
         self.assertEqual(payload["error"]["type"], "model_provider_timeout")
         self.assertEqual(len(chunks), 3)
-        self.assertIn(b"event: terminal_step", chunks[0])
-        self.assertIn(b"event: error", chunks[1])
+        self.assertTrue(chunks[0].startswith(b"data: "))
+        self.assertNotIn(b"event: ", chunks[0])
+        self.assertIn(b'"terminal_step"', chunks[0])
+        self.assertIn(b"Turn 1: read_file", chunks[0])
+        self.assertTrue(chunks[1].startswith(b"data: "))
+        self.assertNotIn(b"event: ", chunks[1])
+        self.assertIn(b'"error"', chunks[1])
+        self.assertIn(b'"status": 504', chunks[1])
         self.assertIn(b"offline timeout", chunks[1])
         self.assertEqual(chunks[-1], b"data: [DONE]\n\n")
+
+    def test_approval_mode_resolution_and_rollback_env_defaults(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {
+                "ONECODE_APPROVAL_MODE": "scoped_auto",
+                "ONECODE_EXECUTION_SCOPE": "patch_guarded",
+                "ONECODE_ROLLBACK_ON_FAILURE": "1",
+            },
+            clear=True,
+        ), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api.run_model_task",
+            return_value={"status": "completed", "reason": "agent_finished", "agent_mode": "terminal"},
+        ) as run_model:
+            _, code = handle_chat_completion(
+                {"messages": [{"role": "user", "content": "修改 src/app.py"}]}
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(run_model.call_args.kwargs["approval_mode"], "scoped_auto")
+            self.assertEqual(run_model.call_args.kwargs["execution_scope"], "patch_guarded")
+            self.assertTrue(run_model.call_args.kwargs["rollback_on_failure"])
+
+            _, code = handle_chat_completion(
+                {
+                    "messages": [{"role": "user", "content": "修改 src/app.py"}],
+                    "metadata": {"approval_mode": "strict", "rollback_on_failure": False},
+                }
+            )
+            self.assertEqual(code, 200)
+            self.assertEqual(run_model.call_args.kwargs["approval_mode"], "strict")
+            self.assertFalse(run_model.call_args.kwargs["rollback_on_failure"])
+
+            payload, code = handle_chat_completion(
+                {
+                    "messages": [{"role": "user", "content": "修改 src/app.py"}],
+                    "metadata": {"approval_mode": "yolo"},
+                }
+            )
+            self.assertEqual(code, 400)
+            self.assertEqual(payload["error"]["type"], "invalid_approval_mode")
+
+    def test_read_task_forces_read_only_execution_scope(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {"ONECODE_EXECUTION_SCOPE": "patch_guarded", "ONECODE_APPROVAL_MODE": "scoped_auto"},
+            clear=True,
+        ), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api.run_model_task",
+            return_value={"status": "completed", "reason": "agent_finished", "agent_mode": "terminal"},
+        ) as run_model:
+            _, code = handle_chat_completion(
+                {"messages": [{"role": "user", "content": "检查 src/app.py 的结构"}]}
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(run_model.call_args.kwargs["execution_scope"], "read_only")
+        self.assertTrue(run_model.call_args.kwargs["sandbox_config"].workspace_read_only)
+
+    def test_title_generation_request_routes_to_direct_chat(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ", {}, clear=True,
+        ), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api.direct_chat_completion", return_value="Fix App Bug",
+        ) as direct_chat, patch("onecode.web.api.run_model_task") as run_model:
+            payload, code = handle_chat_completion(
+                {
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": "Provide a concise, 5-word-or-less title for the conversation: 修复 src/app.py 里的 Bug",
+                        }
+                    ]
+                }
+            )
+        self.assertEqual(code, 200)
+        self.assertEqual(payload["onecode"]["mode"], "chat")
+        self.assertEqual(payload["choices"][0]["message"]["content"], "Fix App Bug")
+        direct_chat.assert_called_once()
+        run_model.assert_not_called()
+
+    def test_multiturn_conversation_context_injected_only_when_prior_turns_exist(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ", {}, clear=True,
+        ), patch(
+            "onecode.web.api_handlers.workspace_from_request", return_value=Path(tmp),
+        ), patch("onecode.web.api.read_model_config", return_value={}), patch(
+            "onecode.web.api.run_model_task",
+            return_value={"status": "completed", "reason": "agent_finished", "agent_mode": "terminal"},
+        ) as run_model:
+            handle_chat_completion(
+                {"messages": [{"role": "user", "content": "修改 src/app.py"}]}
+            )
+            self.assertEqual(run_model.call_args.args[0], "修改 src/app.py")
+
+            handle_chat_completion(
+                {
+                    "messages": [
+                        {"role": "user", "content": "We want parse_int to return 0 on empty input."},
+                        {"role": "assistant", "content": "Got it, I can update src/app.py accordingly."},
+                        {"role": "user", "content": "修改 src/app.py 按上面方案实现"},
+                    ]
+                }
+            )
+            prompt = run_model.call_args.args[0]
+            self.assertIn("Conversation context", prompt)
+            self.assertIn("parse_int to return 0", prompt)
+            self.assertIn("Got it, I can update src/app.py", prompt)
+            self.assertIn("Current request:\n修改 src/app.py 按上面方案实现", prompt)
+
+    def test_read_only_chat_slash_commands_work_offline_without_leaking_keys(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        secret_key = "sk-slash-secret-do-not-leak"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {"ONECODE_WORKSPACE_ROOT": tmp, "ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp, "OPENAI_API_KEY": secret_key},
+            clear=True,
+        ), patch(
+            "onecode.web.api.project_status_payload",
+            return_value={
+                "workspace": tmp,
+                "git": {"present": True},
+                "verifier_policy": {"present": False},
+                "effective_model_config": {"provider": "chat", "model": "m", "configured": True},
+                "latest_run": {"run_id": "r1", "status": "completed", "delivery_status": "deliverable", "reason": None},
+            },
+        ), patch(
+            "onecode.web.api.list_runs",
+            return_value={"runs": [{"run_id": "r1", "status": "completed", "delivery_status": "deliverable"}]},
+        ), patch(
+            "onecode.web.api.inspect_run",
+            return_value=(0, {"run_id": "r1", "status": "completed", "delivery_status": "deliverable", "reason": None}),
+        ), patch(
+            "onecode.web.api_handlers.handle_onecode_doctor",
+            return_value=(
+                {
+                    "status": "ok",
+                    "checks": [
+                        {"name": "deployment_boundary", "passed": True, "detail": {"production_ready": False, "docker_ready": False, "command_sandbox": "auto"}},
+                    ],
+                },
+                200,
+            ),
+        ), patch("onecode.web.api.direct_chat_completion") as direct_chat, patch(
+            "onecode.web.api.run_model_task"
+        ) as run_model:
+            for cmd, expected in (
+                ("/help", "/status"),
+                ("/status", "r1"),
+                ("/runs", "deliverable"),
+                ("/inspect r1", "运行详情"),
+                ("/doctor", "deployment_boundary"),
+            ):
+                with self.subTest(cmd=cmd):
+                    payload, code = handle_chat_completion({"messages": [{"role": "user", "content": cmd}]})
+                    self.assertEqual(code, 200)
+                    self.assertEqual(payload["onecode"]["mode"], "command")
+                    text = payload["choices"][0]["message"]["content"]
+                    self.assertIn(expected, text)
+                    self.assertNotIn(secret_key, text)
+            direct_chat.assert_not_called()
+            run_model.assert_not_called()
+
+    def test_format_run_result_renders_rich_terminal_summary_and_strict_hint(self):
+        from onecode.web.api_handlers import format_run_result
+
+        rendered = format_run_result(
+            {
+                "run_id": "term-1",
+                "agent_mode": "terminal",
+                "status": "halted",
+                "delivery_status": "blocked",
+                "reason": "verifier_failed",
+                "detail": "unit test failed",
+                "turns_completed": 4,
+                "blocked_approvals_count": 1,
+                "modified_files": ["src/app.py"],
+                "verifier_results": [{"id": "python-unittest", "status": "failed", "stderr_tail": "AssertionError: 1 != 2"}],
+                "rollback": {"rolled_back": True, "restored_files": ["src/app.py"], "removed_files": []},
+                "wal_path": "/tmp/global-ledger.jsonl",
+            },
+            "model",
+        )
+        self.assertIn("verifier_failed", rendered)
+        self.assertIn("交付: blocked", rendered)
+        self.assertIn("src/app.py", rendered)
+        self.assertIn("AssertionError: 1 != 2", rendered)
+        self.assertIn("rolled_back=True", rendered)
+        self.assertIn("ONECODE_APPROVAL_MODE=scoped_auto", rendered)
+        self.assertIn("Evidence WAL:", rendered)
+
+        strict_text = format_run_result(
+            {"status": "halted", "reason": "approval_required", "agent_mode": "terminal"},
+            "approval_required",
+        )
+        self.assertNotIn("`None`", strict_text)
+        self.assertIn("strict", strict_text)
+        self.assertIn("scoped_auto", strict_text)
 
     def test_plan_approval_uses_configured_http_timeout_for_execution_and_repair(self):
         from onecode.kernel.approval_plans import persist_approval_plan

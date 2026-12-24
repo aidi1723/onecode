@@ -146,6 +146,9 @@ class ShellLauncherConfigTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
         self.assertIn("version: 1.3.19", text)
         self.assertIn("maxRetries: 0", text)
+        self.assertIn("titleConvo: false", text)
+        self.assertNotIn("titleConvo: true", text)
+        self.assertNotIn("titleModel:", text)
         self.assertIn("summarize: false", text)
         self.assertIn("agents:\n    use: false", text)
         self.assertIn("prompts:\n    use: false", text)
@@ -160,7 +163,26 @@ class ShellLauncherConfigTests(unittest.TestCase):
 
         self.assertEqual(env["ONECODE_MODEL_TIMEOUT_SECONDS"], "12.5")
         self.assertEqual(env["ONECODE_AGENT_MODE"], "terminal")
+        self.assertEqual(env["ONECODE_APPROVAL_MODE"], "scoped_auto")
+        self.assertEqual(env["ONECODE_EXECUTION_SCOPE"], "patch_guarded")
+        self.assertEqual(env["ONECODE_ROLLBACK_ON_FAILURE"], "1")
         self.assertEqual(env["ONECODE_STREAM_CHAT"], "1")
+
+        custom_env = build_onecode_env(
+            config,
+            {
+                "ONECODE_AGENT_MODE": "phased_terminal",
+                "ONECODE_APPROVAL_MODE": "strict",
+                "ONECODE_EXECUTION_SCOPE": "full_terminal",
+                "ONECODE_ROLLBACK_ON_FAILURE": "0",
+                "ONECODE_STREAM_CHAT": "0",
+            },
+        )
+        self.assertEqual(custom_env["ONECODE_AGENT_MODE"], "phased_terminal")
+        self.assertEqual(custom_env["ONECODE_APPROVAL_MODE"], "strict")
+        self.assertEqual(custom_env["ONECODE_EXECUTION_SCOPE"], "full_terminal")
+        self.assertEqual(custom_env["ONECODE_ROLLBACK_ON_FAILURE"], "0")
+        self.assertEqual(custom_env["ONECODE_STREAM_CHAT"], "0")
 
     def test_provenance_rejects_the_previous_shell_version(self):
         with tempfile.TemporaryDirectory() as tmp:

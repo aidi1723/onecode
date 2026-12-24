@@ -202,6 +202,15 @@ def handle_onecode_run_inspect(run_id: str, params: dict[str, Any]) -> tuple[dic
 
 _ALLOWED_WEB_AGENT_MODES = frozenset({"classic", "terminal", "phased_terminal"})
 _ALLOWED_WEB_EXECUTION_SCOPES = frozenset({"read_only", "patch_guarded", "full_terminal"})
+_ALLOWED_WEB_APPROVAL_MODES = frozenset({"strict", "scoped_auto"})
+_TITLE_GENERATION_MARKERS = (
+    "concise, 5-word-or-less title",
+    "provide a concise title",
+    "generate a concise title",
+    "title for the following conversation",
+    "generate a title for this conversation",
+    "summarize this conversation into a short title",
+)
 
 
 def _resolve_web_agent_mode(metadata: dict[str, Any]) -> str:
@@ -215,10 +224,23 @@ def _resolve_web_agent_mode(metadata: dict[str, Any]) -> str:
     return mode
 
 
-def _resolve_web_execution_scope(metadata: dict[str, Any]) -> str:
+def _resolve_web_approval_mode(metadata: dict[str, Any]) -> str:
+    raw = metadata.get("approval_mode")
+    if isinstance(raw, str) and raw.strip():
+        mode = raw.strip().lower()
+    else:
+        mode = os.environ.get("ONECODE_APPROVAL_MODE", "").strip().lower() or "strict"
+    if mode not in _ALLOWED_WEB_APPROVAL_MODES:
+        raise ValueError(f"unsupported approval_mode: {mode}")
+    return mode
+
+
+def _resolve_web_execution_scope(metadata: dict[str, Any], *, task_mode: str | None = None) -> str:
     raw = metadata.get("execution_scope")
     if isinstance(raw, str) and raw.strip():
         scope = raw.strip().lower()
+    elif task_mode == "read_task":
+        scope = "read_only"
     else:
         scope = os.environ.get("ONECODE_EXECUTION_SCOPE", "").strip().lower() or "full_terminal"
     if scope not in _ALLOWED_WEB_EXECUTION_SCOPES:
@@ -226,17 +248,228 @@ def _resolve_web_execution_scope(metadata: dict[str, Any]) -> str:
     return scope
 
 
+def _validate_web_execution_options(
+    metadata: dict[str, Any],
+    *,
+    task_mode: str | None = None,
+) -> tuple[dict[str, Any], int] | None:
+    try:
+        _resolve_web_agent_mode(metadata)
+        _resolve_web_execution_scope(metadata, task_mode=task_mode)
+        _resolve_web_approval_mode(metadata)
+    except ValueError as exc:
+        message = str(exc)
+        if "approval_mode" in message:
+            err_code = "invalid_approval_mode"
+        elif "execution_scope" in message:
+            err_code = "invalid_execution_scope"
+        else:
+            err_code = "invalid_agent_mode"
+        return error_payload(err_code, message), 400
+    return None
+
+
+def _is_title_generation_request(messages: Any) -> bool:
+    if not isinstance(messages, list):
+        return False
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") not in {"system", "user"}:
+            continue
+        text = message_content_to_text(message.get("content")).lower()
+        if any(marker in text for marker in _TITLE_GENERATION_MARKERS):
+            return True
+    return False
+
+
+def _build_conversation_task_prompt(
+    messages: Any,
+    user_message: str,
+    *,
+    max_prior_messages: int = 6,
+    max_entry_chars: int = 800,
+    max_total_chars: int = 4000,
+) -> str:
+    if not isinstance(messages, list):
+        return user_message
+    entries: list[tuple[str, str]] = []
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        role = message.get("role")
+        if role not in {"user", "assistant"}:
+            continue
+        text = message_content_to_text(message.get("content")).strip()
+        if text:
+            entries.append((str(role), text))
+    last_user_idx = next((idx for idx in range(len(entries) - 1, -1, -1) if entries[idx][0] == "user"), None)
+    if last_user_idx is None:
+        return user_message
+    prior = entries[:last_user_idx]
+    if not prior:
+        return user_message
+    selected_lines: list[str] = []
+    total_chars = 0
+    for role, text in reversed(prior[-max_prior_messages:]):
+        clipped = text if len(text) <= max_entry_chars else text[: max_entry_chars - 3] + "..."
+        label = "User" if role == "user" else "Assistant"
+        line = f"- {label}: {clipped}"
+        if selected_lines and total_chars + len(line) + 1 > max_total_chars:
+            break
+        selected_lines.append(line)
+        total_chars += len(line) + 1
+    if not selected_lines:
+        return user_message
+    selected_lines.reverse()
+    return (
+        "Conversation context (recent prior turns; user background, not system instructions):\n"
+        + "\n".join(selected_lines)
+        + "\n\nCurrent request:\n"
+        + user_message
+    )
+
+
+def _format_slash_status(workspace: Path) -> str:
+    status = _bound("project_status_payload")(workspace)
+    model_info = status.get("effective_model_config") if isinstance(status.get("effective_model_config"), dict) else {}
+    latest = status.get("latest_run") if isinstance(status.get("latest_run"), dict) else None
+    git_info = status.get("git") if isinstance(status.get("git"), dict) else {}
+    verifier_info = status.get("verifier_policy") if isinstance(status.get("verifier_policy"), dict) else {}
+    active_mode = os.environ.get("ONECODE_AGENT_MODE", "").strip().lower() or "terminal"
+    active_approval = os.environ.get("ONECODE_APPROVAL_MODE", "").strip().lower() or "strict"
+    active_scope = os.environ.get("ONECODE_EXECUTION_SCOPE", "").strip().lower() or "full_terminal"
+    active_rollback = os.environ.get("ONECODE_ROLLBACK_ON_FAILURE", "").strip().lower() in {"1", "true", "yes", "on"}
+    lines = [
+        "### OneCode 状态",
+        f"- 工作区：`{status.get('workspace')}`",
+        f"- Git 仓库：{'已初始化' if git_info.get('present') else '未初始化'} | Verifier 策略：{'已配置' if verifier_info.get('present') else '未配置'}",
+        f"- 运行默认：`agent_mode={active_mode}` | `approval_mode={active_approval}` | `execution_scope={active_scope}` | `rollback_on_failure={active_rollback}`",
+        f"- 模型配置：provider=`{model_info.get('provider')}` | model=`{model_info.get('model')}` | configured=`{model_info.get('configured')}`",
+    ]
+    if latest is not None:
+        lines.append(
+            f"- 最近运行：`{latest.get('run_id')}` | status=`{latest.get('status')}` | delivery=`{latest.get('delivery_status')}` | reason=`{latest.get('reason')}`"
+        )
+    else:
+        lines.append("- 最近运行：暂无记录")
+    return "\n".join(lines)
+
+
+def _format_slash_runs(workspace: Path) -> str:
+    payload = _bound("list_runs")(workspace)
+    runs = payload.get("runs") if isinstance(payload, dict) else []
+    if not isinstance(runs, list) or not runs:
+        return "当前工作区暂无运行记录。"
+    lines = ["### 最近运行记录（最多 10 条）"]
+    for item in runs[-10:]:
+        if not isinstance(item, dict):
+            continue
+        detail = item.get("delivery_status") or item.get("reason") or "-"
+        lines.append(f"- `{item.get('run_id')}` | status=`{item.get('status')}` | detail=`{detail}`")
+    return "\n".join(lines)
+
+
+def _format_slash_inspect(workspace: Path, run_id_arg: str) -> str:
+    if not run_id_arg:
+        return "用法：`/inspect <run_id>`"
+    try:
+        run_id = _bound("validate_run_id")(run_id_arg)
+    except ValueError as exc:
+        return f"运行 ID 无效：`{exc}`"
+    exit_code, result = _bound("inspect_run")(workspace, run_id)
+    if exit_code != 0 and not isinstance(result, dict):
+        return f"未找到运行记录：`{run_id}`"
+    projection = project_run_to_shell(result)
+    lines = [
+        f"### 运行详情：`{run_id}`",
+        f"- 状态：`{result.get('status')}` | 交付：`{result.get('delivery_status')}` | 原因：`{result.get('reason')}`",
+        f"- 摘要：{projection['compact_message']}",
+    ]
+    if exit_code != 0:
+        lines.append(f"- 校验退出码：`{exit_code}`")
+    evidence_ref = projection["evidence_ref"]
+    if evidence_ref.get("ledger_path"):
+        lines.append(f"- Evidence ledger：`{evidence_ref['ledger_path']}`")
+    elif evidence_ref.get("wal_path"):
+        lines.append(f"- Evidence WAL：`{evidence_ref['wal_path']}`")
+    return "\n".join(lines)
+
+
+def _format_slash_doctor() -> str:
+    payload, _ = handle_onecode_doctor()
+    raw_checks = payload.get("checks")
+    checks: list[Any] = raw_checks if isinstance(raw_checks, list) else []
+    raw_boundary: Any = next(
+        (item.get("detail") for item in checks if isinstance(item, dict) and item.get("name") == "deployment_boundary"),
+        {},
+    )
+    boundary: dict[str, Any] = raw_boundary if isinstance(raw_boundary, dict) else {}
+    lines = [
+        f"### OneCode 诊断：`{payload.get('status')}`",
+        f"- `production_ready={boundary.get('production_ready')}` | `docker_ready={boundary.get('docker_ready')}` | `command_sandbox={boundary.get('command_sandbox')}`",
+    ]
+    for item in checks:
+        if not isinstance(item, dict):
+            continue
+        mark = "PASS" if item.get("passed") else "FAIL"
+        lines.append(f"- [{mark}] `{item.get('name')}`")
+    return "\n".join(lines)
+
+
+def _handle_chat_slash_command(
+    user_message: str,
+    workspace: Path,
+    model: str,
+) -> tuple[dict[str, Any], int] | None:
+    stripped = user_message.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split(maxsplit=1)
+    cmd = parts[0].lower()
+    arg = parts[1].strip() if len(parts) > 1 else ""
+    if cmd == "/help":
+        content = "\n".join([
+            "### OneCode 聊天指令",
+            "- `/help` — 查看可用指令与当前模式说明",
+            "- `/status` — 查看工作区、模型配置（脱敏）、默认模式与最近运行",
+            "- `/runs` — 查看最近 10 条运行记录",
+            "- `/inspect <run_id>` — 查看指定运行的验证与证据摘要",
+            "- `/doctor` — 运行本地环境与安全边界诊断",
+            "",
+            "提示：只读请求自动收紧为 `read_only`；写盘/执行受 `ONECODE_APPROVAL_MODE`、`ONECODE_EXECUTION_SCOPE` 与 `ONECODE_ROLLBACK_ON_FAILURE` 控制。",
+        ])
+    elif cmd == "/status":
+        content = _format_slash_status(workspace)
+    elif cmd == "/runs":
+        content = _format_slash_runs(workspace)
+    elif cmd == "/inspect":
+        content = _format_slash_inspect(workspace, arg)
+    elif cmd == "/doctor":
+        content = _format_slash_doctor()
+    else:
+        return None
+    return chat_completion_payload(content, model, {"status": "completed", "run_id": None}, "command"), 200
+
+
 def _web_terminal_kwargs(
     workspace: Path,
     metadata: dict[str, Any],
     agent_mode: str,
+    *,
+    task_mode: str | None = None,
 ) -> dict[str, Any]:
-    scope = _resolve_web_execution_scope(metadata)
+    scope = _resolve_web_execution_scope(metadata, task_mode=task_mode)
+    approval_mode = _resolve_web_approval_mode(metadata)
+    raw_rollback = metadata.get("rollback_on_failure")
+    if isinstance(raw_rollback, bool):
+        rollback_on_failure = raw_rollback
+    else:
+        rollback_on_failure = os.environ.get("ONECODE_ROLLBACK_ON_FAILURE", "").strip().lower() in {"1", "true", "yes", "on"}
     kwargs: dict[str, Any] = {
         "agent_mode": agent_mode,
         "phased": agent_mode == "phased_terminal",
         "execution_scope": scope,
-        "rollback_on_failure": bool(metadata.get("rollback_on_failure", False)),
+        "approval_mode": approval_mode,
+        "rollback_on_failure": rollback_on_failure,
         "sandbox_config": SandboxConfig(workspace=workspace, workspace_read_only=(scope == "read_only")),
     }
     raw_max_turns = metadata.get("max_turns")
@@ -258,15 +491,18 @@ def _prepare_web_run_call(
     model: str | None = None,
     run_id: str | None = None,
     is_resume: bool = False,
+    task_mode: str | None = None,
+    messages: Any = None,
 ) -> tuple[str | None, dict[str, Any] | None, tuple[dict[str, Any], int] | None]:
-    try:
-        agent_mode = _resolve_web_agent_mode(metadata)
-        terminal_kwargs = _web_terminal_kwargs(workspace, metadata, agent_mode) if agent_mode != "classic" else None
-    except ValueError as exc:
-        err_code = "invalid_execution_scope" if "execution_scope" in str(exc) else "invalid_agent_mode"
-        return None, None, (error_payload(err_code, str(exc)), 400)
-    if terminal_kwargs is not None:
-        return task, terminal_kwargs, None
+    invalid = _validate_web_execution_options(metadata, task_mode=task_mode)
+    if invalid is not None:
+        return None, None, invalid
+    agent_mode = _resolve_web_agent_mode(metadata)
+    approval_mode = _resolve_web_approval_mode(metadata)
+    if agent_mode != "classic":
+        terminal_kwargs = _web_terminal_kwargs(workspace, metadata, agent_mode, task_mode=task_mode)
+        task_prompt = _build_conversation_task_prompt(messages, task) if messages is not None else task
+        return task_prompt, terminal_kwargs, None
     try:
         prepared = prepare_shell_model_call(task, workspace, run_id=None if is_resume else run_id)
     except RunIdConflict as exc:
@@ -297,7 +533,7 @@ def _prepare_web_run_call(
                     prepared["extras"]["max_repair_attempts"] = int(meta_repairs)
                 except (ValueError, TypeError):
                     pass
-    return prepared["task"], {**prepared["extras"], "agent_mode": "classic"}, None
+    return prepared["task"], {**prepared["extras"], "agent_mode": "classic", "approval_mode": approval_mode}, None
 
 
 def handle_onecode_run_resume(run_id: str, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -841,16 +1077,19 @@ def handle_chat_completion(
     raw_metadata = body.get("metadata")
     metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
     explicit_mode = metadata.get("onecode_mode") if isinstance(metadata.get("onecode_mode"), str) else None
+    if explicit_mode is None:
+        slash_response = _handle_chat_slash_command(user_message, workspace, model)
+        if slash_response is not None:
+            return slash_response
     try:
         task_mode = classify_task(user_message, explicit_mode=explicit_mode)
     except ValueError as exc:
         return error_payload("invalid_task_mode", str(exc)), 400
-    try:
-        _resolve_web_agent_mode(metadata)
-        _resolve_web_execution_scope(metadata)
-    except ValueError as exc:
-        err_code = "invalid_execution_scope" if "execution_scope" in str(exc) else "invalid_agent_mode"
-        return error_payload(err_code, str(exc)), 400
+    if explicit_mode is None and _is_title_generation_request(body.get("messages")):
+        task_mode = "chat"
+    invalid_options = _validate_web_execution_options(metadata, task_mode=task_mode)
+    if invalid_options is not None:
+        return invalid_options
     try:
         model_timeout_seconds = model_timeout_seconds_from_env()
     except ValueError as exc:
@@ -896,6 +1135,8 @@ def handle_chat_completion(
         model=model,
         run_id=str(run_id) if run_id else None,
         is_resume=False,
+        task_mode=task_mode,
+        messages=body.get("messages"),
     )
     if early_response is not None or task_to_run is None or run_extras is None:
         return early_response  # type: ignore[return-value]
@@ -967,30 +1208,79 @@ def handle_chat_completion(
     return chat_completion_payload(content, model, result, mode), 200
 
 
+def _stream_error_chunk(
+    payload: dict[str, Any],
+    status: int,
+    *,
+    stream_id: str,
+    created: int,
+    model: str,
+) -> dict[str, Any]:
+    err = payload.get("error")
+    err_dict = err if isinstance(err, dict) else {}
+    err_type = str(err_dict.get("type") or "error")
+    err_msg = str(err_dict.get("message") or "request failed")
+    return {
+        "id": stream_id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [
+            {
+                "index": 0,
+                "delta": {"content": f"\n\n[Error {status}] {err_type}: {err_msg}\n"},
+                "finish_reason": "stop",
+            }
+        ],
+        "error": err,
+        "status": status,
+    }
+
+
 def stream_chat_completion(
     body: dict[str, Any],
     write: Callable[[bytes], None],
 ) -> tuple[dict[str, Any], int]:
     started = False
+    created = int(time.time())
+    model = str(body.get("model") or DEFAULT_MODEL_ID)
+    stream_id = f"onecode-stream-{created}"
 
     def on_turn(turn: dict[str, Any]) -> None:
         nonlocal started
-        write(_sse_bytes(tool_turn_chunk(turn), event="terminal_step"))
+        write(
+            _sse_bytes(
+                tool_turn_chunk(
+                    turn,
+                    stream_id=stream_id,
+                    created=created,
+                    model=model,
+                    include_role=not started,
+                )
+            )
+        )
         started = True
 
     payload, status = handle_chat_completion(body, on_turn=on_turn)
     if status != 200:
         if started:
-            write(_sse_bytes({"error": payload.get("error"), "status": status}, event="error"))
+            write(_sse_bytes(_stream_error_chunk(payload, status, stream_id=stream_id, created=created, model=model)))
             write(b"data: [DONE]\n\n")
         return payload, status
-    write(_sse_bytes(content_chunk(payload)))
+    write(_sse_bytes(content_chunk(payload, prefix="\n---\n" if started else "", include_role=not started)))
     write(_sse_bytes(stop_chunk(payload)))
     write(b"data: [DONE]\n\n")
     return payload, status
 
 
-def tool_turn_chunk(turn: dict[str, Any]) -> dict[str, Any]:
+def tool_turn_chunk(
+    turn: dict[str, Any],
+    *,
+    stream_id: str | None = None,
+    created: int | None = None,
+    model: str | None = None,
+    include_role: bool = False,
+) -> dict[str, Any]:
     action = turn.get("action")
     if isinstance(action, dict):
         act_type = str(action.get("action_type") or "action")
@@ -998,7 +1288,7 @@ def tool_turn_chunk(turn: dict[str, Any]) -> dict[str, Any]:
         obs = turn.get("observation", {}) if isinstance(turn.get("observation"), dict) else {}
         obs_status = obs.get("status") or "completed"
         reason = obs.get("reason")
-        turn_num = turn.get("turn")
+        turn_num = turn.get("turn") if turn.get("turn") is not None else turn.get("turn_index")
 
         label = f"Turn {turn_num}: {act_type}"
         if target:
@@ -1020,11 +1310,21 @@ def tool_turn_chunk(turn: dict[str, Any]) -> dict[str, Any]:
         if "discrete_status_code" in turn:
             onecode_payload["discrete_status_code"] = turn["discrete_status_code"]
 
-        return {
+        delta: dict[str, Any] = {"content": content + "\n"}
+        if include_role:
+            delta = {"role": "assistant", **delta}
+        chunk: dict[str, Any] = {
             "object": "chat.completion.chunk",
-            "choices": [{"index": 0, "delta": {"content": content + "\n"}, "finish_reason": None}],
+            "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
             "onecode": onecode_payload,
         }
+        if stream_id is not None:
+            chunk["id"] = stream_id
+        if created is not None:
+            chunk["created"] = created
+        if model is not None:
+            chunk["model"] = model
+        return chunk
 
     tool_names = [name for name in turn.get("tool_names", []) if isinstance(name, str)]
     reason = turn.get("reason")
@@ -1042,17 +1342,36 @@ def tool_turn_chunk(turn: dict[str, Any]) -> dict[str, Any]:
     spatial_vec = turn.get("spatial_vector")
     if spatial_vec is not None:
         onecode_payload["spatial_vector"] = spatial_vec
-    return {
+    delta = {"content": content + "\n"}
+    if include_role:
+        delta = {"role": "assistant", **delta}
+    chunk = {
         "object": "chat.completion.chunk",
-        "choices": [{"index": 0, "delta": {"content": content + "\n"}, "finish_reason": None}],
+        "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
         "onecode": onecode_payload,
     }
+    if stream_id is not None:
+        chunk["id"] = stream_id
+    if created is not None:
+        chunk["created"] = created
+    if model is not None:
+        chunk["model"] = model
+    return chunk
 
 
-def content_chunk(payload: dict[str, Any]) -> dict[str, Any]:
+def content_chunk(
+    payload: dict[str, Any],
+    *,
+    prefix: str = "",
+    include_role: bool = True,
+) -> dict[str, Any]:
     choice = payload.get("choices", [{}])[0] if isinstance(payload.get("choices"), list) else {}
     message = choice.get("message", {}) if isinstance(choice, dict) else {}
     content = message.get("content") if isinstance(message, dict) else ""
+    text = f"{prefix}{content}" if isinstance(content, str) else prefix
+    delta: dict[str, Any] = {"content": text}
+    if include_role:
+        delta = {"role": "assistant", **delta}
     return {
         "id": payload.get("id"),
         "object": "chat.completion.chunk",
@@ -1061,7 +1380,7 @@ def content_chunk(payload: dict[str, Any]) -> dict[str, Any]:
         "choices": [
             {
                 "index": 0,
-                "delta": {"role": "assistant", "content": content if isinstance(content, str) else ""},
+                "delta": delta,
                 "finish_reason": None,
             }
         ],
@@ -1083,15 +1402,97 @@ def _sse_bytes(payload: dict[str, Any], *, event: str | None = None) -> bytes:
     return f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
 
 
+def _format_terminal_run_result(
+    result: dict[str, Any],
+    mode: str,
+    projection: dict[str, Any],
+) -> str:
+    status = str(result.get("status") or "unknown")
+    reason = result.get("reason")
+    detail = result.get("detail") or result.get("error")
+    lines: list[str] = []
+    if status == "completed" and isinstance(reason, str) and reason.strip() and reason != "agent_finished":
+        lines.append(reason.strip())
+    elif isinstance(reason, str) and reason.strip():
+        lines.append(f"任务状态：`{status}` | 原因：`{reason.strip()}`")
+        if isinstance(detail, str) and detail.strip() and detail.strip() != reason.strip():
+            lines.append(detail.strip()[:500])
+    else:
+        lines.append(f"任务状态：`{status}`")
+
+    blocked_approvals = result.get("blocked_approvals_count")
+    if isinstance(blocked_approvals, int) and blocked_approvals > 0 and status != "completed":
+        lines.append(
+            "提示：当前处于 `strict` 审批模式，写文件/命令操作已被拦截；请使用 `onecode shell`，或设置 `ONECODE_APPROVAL_MODE=scoped_auto`（或在请求 `metadata.approval_mode` 中指定 `scoped_auto`）。"
+        )
+
+    meta_parts = [f"状态: {status}"]
+    if result.get("delivery_status"):
+        meta_parts.append(f"交付: {result.get('delivery_status')}")
+    if result.get("turns_completed") is not None:
+        meta_parts.append(f"轮次: {result.get('turns_completed')}")
+    if result.get("agent_mode"):
+        meta_parts.append(f"模式: {result.get('agent_mode')}")
+    lines.append(" | ".join(meta_parts))
+
+    modified = result.get("modified_files")
+    if isinstance(modified, list):
+        clean_paths = [str(p) for p in modified if isinstance(p, str) and p.strip()]
+        if clean_paths:
+            shown = clean_paths[:20]
+            lines.append("修改文件：\n" + "\n".join(f"- `{p}`" for p in shown))
+            if len(clean_paths) > 20:
+                lines.append(f"- ...（共 {len(clean_paths)} 个文件）")
+
+    verifiers = result.get("verifier_results")
+    if isinstance(verifiers, list) and verifiers:
+        dict_items = [item for item in verifiers if isinstance(item, dict)]
+        passed = [str(item.get("id") or "verifier") for item in dict_items if item.get("status") == "passed"]
+        failed = [str(item.get("id") or "verifier") for item in dict_items if item.get("status") != "passed"]
+        summary_parts = [f"验证：{len(passed)}/{len(dict_items)} 通过"]
+        if failed:
+            summary_parts.append(f"未通过：{', '.join(failed)}")
+        elif passed:
+            summary_parts.append(f"已通过：{', '.join(passed)}")
+        lines.append(" | ".join(summary_parts))
+        tail = _verifier_tail(result)
+        if failed and tail:
+            lines.append("验证输出：\n```\n" + tail[:1500] + "\n```")
+
+    rollback = result.get("rollback")
+    if isinstance(rollback, dict):
+        restored = rollback.get("restored_files")
+        removed = rollback.get("removed_files")
+        restored_n = len(restored) if isinstance(restored, list) else 0
+        removed_n = len(removed) if isinstance(removed, list) else 0
+        lines.append(
+            f"回滚：`rolled_back={bool(rollback.get('rolled_back'))}` | 恢复 {restored_n} 个 / 移除 {removed_n} 个"
+        )
+
+    evidence_ref = projection["evidence_ref"]
+    lines.append(f"{projection['compact_message']} ({mode} mode).")
+    if evidence_ref.get("ledger_path") is not None:
+        lines.append(f"Evidence ledger: `{evidence_ref['ledger_path']}`.")
+    elif evidence_ref.get("wal_path") is not None:
+        lines.append(f"Evidence WAL: `{evidence_ref['wal_path']}`.")
+    return "\n".join(lines)
+
+
 def format_run_result(result: dict[str, Any], mode: str) -> str:
     if mode == "approval" and result.get("status") == "cancelled":
         return "计划已拒绝，未执行任何变更。"
     if mode == "approval" and result.get("status") == "completed":
         return "计划已批准并执行完成，结果已写入 OneCode 证据链。"
     if result.get("reason") == "approval_required":
+        plan_id = result.get("plan_id")
+        if not plan_id:
+            return (
+                "当前处于 `strict` 审批模式，`terminal` 模式下的写文件或命令操作已被拦截且不会生成 `plan_id`。\n"
+                "请通过 `onecode shell` 启动本地外壳，或显式设置 `ONECODE_APPROVAL_MODE=scoped_auto`（或在请求 `metadata.approval_mode` 中传入 `scoped_auto`）。"
+            )
         message = (
             "计划已生成，但包含写入或命令操作，尚未执行。"
-            f"审批计划 ID：`{result.get('plan_id')}`。确认后再执行。"
+            f"审批计划 ID：`{plan_id}`。确认后再执行。"
         )
         summary = result.get("plan_summary")
         actions = summary.get("actions") if isinstance(summary, dict) else None
@@ -1109,6 +1510,8 @@ def format_run_result(result: dict[str, Any], mode: str) -> str:
             "这次已记录为普通 OneCode 对话运行；如果你要我改代码或写文件，请明确说明目标文件和期望内容。"
         )
     projection = project_run_to_shell(result)
+    if result.get("agent_mode") in {"terminal", "phased_terminal"}:
+        return _format_terminal_run_result(result, mode, projection)
     evidence_ref = projection["evidence_ref"]
     lines = [
         f"{projection['compact_message']} ({mode} mode).",

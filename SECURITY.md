@@ -2,7 +2,7 @@
 
 ## Supported Versions
 
-Security support currently applies to the active public release line (`1.6.0`).
+Security support currently applies to the active public release line (`1.6.1`).
 
 ## Reporting A Vulnerability
 
@@ -17,7 +17,7 @@ credentials, model provider keys, or workspace data.
 OneCode is a local kernel. These controls are enforced in the current tree:
 
 - workspace path checks reject traversal, case-variant sensitive paths, symlinks, and `.onecode/` writes
-- model-planned writes and commands on the web resume path require explicit approval
+- model-planned writes and commands on the web resume path require explicit approval; standalone `onecode serve` defaults to `approval_mode="strict"` while local `onecode shell` sets `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, and `ONECODE_ROLLBACK_ON_FAILURE=1` (read queries always tighten to `read_only`)
 - approval plans are authenticated with a private HMAC key under `ONECODE_HOME`
 - verifier commands cannot impersonate Python by path, and verifier processes do not inherit API keys
 - local HTTP requests must target the loopback listener; non-JSON content types are rejected

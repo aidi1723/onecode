@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.6.1] - 2026-12-24
+
+### Fixed & Improved
+- **LibreChat `v0.8.9` Direct-Bridge Closure**:
+  - `src/onecode/shell_launcher.py` now sets `titleConvo: false` (removing `titleModel: 'onecode-agent'`) and defaults `build_onecode_env()` to `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, and `ONECODE_ROLLBACK_ON_FAILURE=1` so local shell sessions can edit code and run verification without hitting the `strict` approval deadlock while keeping destructive commands, control-plane files, and tests blocked. Standalone `onecode serve` stays fail-closed at `strict`.
+  - `src/onecode/web/api_handlers.py` validates `approval_mode` (returning `400 invalid_approval_mode` on invalid values), auto-tightens `read_task` requests to `execution_scope="read_only"`, guards against title-generation prompts triggering coding tasks, and injects bounded recent multi-turn chat context into `terminal` task prompts (preserving single-turn prompts verbatim).
+  - Switched `stream_chat_completion` to standard unnamed OpenAI SSE `data:` chunks (removing custom `event:` headers ignored by OpenAI SDK/LibreChat clients), fixed `turn_index` labeling in `tool_turn_chunk`, and emitted structured error chunks with `finish_reason="stop"` before `data: [DONE]`.
+  - Upgraded `format_run_result` for `terminal` / `phased_terminal` runs to display final explanation, delivery status, modified files, verifier summary/tail, rollback status, and actionable `strict`-mode guidance when no `plan_id` exists.
+  - Added offline read-only in-chat slash commands (`/help`, `/status`, `/runs`, `/inspect <run_id>`, `/doctor`) returning `mode="command"` with zero LLM calls and redacted model details.
+- **Tests**: Updated `tests/test_shell_launcher.py` and `tests/test_web_api_handlers.py`, and added `tests/test_web_terminal_bridge_e2e.py` verifying real `TerminalSession` edit+verify streaming under `scoped_auto` + `patch_guarded`, destructive/test-tamper blocking, and bare `strict` behavior.
+
 ## [1.6.0] - 2026-12-24
 
 ### Changed
