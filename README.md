@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.6.1`）
+### 自托管受控自主编码智能体内核（`v1.7.0`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.6.1)                                      |
+|                                        OneCode Kernel (v1.7.0)                                      |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -262,8 +262,13 @@ ONECODE_API_TOKEN=<local-token> python3 -m onecode serve --host 127.0.0.1 --port
 # Launch external LibreChat v0.8.9 web shell (requires ONECODE_LIBRECHAT_DIR or ../onecode-librechat) / 启动外部 LibreChat v0.8.9
 onecode shell --workspace ./my-project
 ```
-The self-built Textual TUI was removed in `v1.6.0`; headless SSH workflows use CLI (`onecode run-model`, `onecode run`, `onecode inspect`), while interactive chat runs through the external **LibreChat `v0.8.9`** shell (`librechat.onecode.yaml` `version: 1.3.19`, `titleConvo: false`) over `onecode serve` with `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, `ONECODE_ROLLBACK_ON_FAILURE=1`, automatic `read_task -> read_only` downgrading, multi-turn context carryover, standard OpenAI-compatible SSE streaming (`ONECODE_STREAM_CHAT=1`), rich terminal result rendering, and offline `/help`, `/status`, `/runs`, `/inspect`, `/doctor` slash commands.  
-自研 Textual TUI 已于 `v1.6.0` 剥离：无界面 SSH 场景直接使用 CLI（`onecode run-model` / `run` / `inspect`），交互式对话界面统一由外部 **LibreChat `v0.8.9`** 壳（`librechat.onecode.yaml` `version: 1.3.19`、`titleConvo: false`）经 `onecode serve` 接入，本地 `onecode shell` 默认启用 `agent_mode=terminal`、`ONECODE_APPROVAL_MODE=scoped_auto`、`ONECODE_EXECUTION_SCOPE=patch_guarded`、`ONECODE_ROLLBACK_ON_FAILURE=1`、`read_task` 自动只读降权、多轮上下文注入、标准 OpenAI 兼容 SSE 流式进度（`ONECODE_STREAM_CHAT=1`）、结构化终态结果输出以及离线 `/help` `/status` `/runs` `/inspect` `/doctor` 指令。
+The self-built Textual TUI was removed in `v1.6.0`; headless SSH workflows use CLI (`onecode run-model`, `onecode run`, `onecode inspect`), while interactive chat runs through the external **LibreChat `v0.8.9`** shell (`librechat.onecode.yaml` `version: 1.3.19`, `titleConvo: false`) combining:
+- **Native MCP + `toolApproval` Popup (`ENDPOINTS=custom,agents`)**: 10-tool `onecode mcp` stdio server with read-only tools auto-allowed (`doctor`, `ledger`, `locate`, `audit`, `inspect`, `verifier_presets`) and mutating/execution tools gated by LibreChat native approval cards (`onecode_run_task`, `onecode_resume`, `onecode_verify`, `onecode_sandbox`; `allowAlways: false`, MongoDB checkpointer).
+- **Direct Bridge (`onecode serve`)**: `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, `ONECODE_ROLLBACK_ON_FAILURE=1`, OpenAI `tools`/`tool_calls` passthrough (streaming & non-streaming), `read_task -> read_only`, multi-turn context carryover, standard OpenAI SSE progress (`ONECODE_STREAM_CHAT=1`), and stateless chat controls (`/help`, `/status`, `/runs`, `/inspect`, `/doctor`, `/verifiers`, `/verify`, `/use`, `/phased`, `/readonly`, `/run`, `/resume`).
+
+自研 Textual TUI 已于 `v1.6.0` 剥离：无界面 SSH 场景直接使用 CLI（`onecode run-model` / `run` / `inspect`），交互式对话界面统一由外部 **LibreChat `v0.8.9`** 壳（`librechat.onecode.yaml` `version: 1.3.19`、`titleConvo: false`）驱动，同时提供：
+- **原生 MCP + `toolApproval` 审批弹窗（`ENDPOINTS=custom,agents`）**：10 工具 `onecode mcp` stdio 服务，只读诊断免批自动运行（`doctor`、`ledger`、`locate`、`audit`、`inspect`、`verifier_presets`），写盘/执行/验证/沙箱触发 LibreChat 原生审批卡片（`onecode_run_task`、`onecode_resume`、`onecode_verify`、`onecode_sandbox`；`allowAlways: false` + MongoDB 持久化挂起）。
+- **直连桥接网关（`onecode serve`）**：默认启用 `agent_mode=terminal`、`ONECODE_APPROVAL_MODE=scoped_auto`、`ONECODE_EXECUTION_SCOPE=patch_guarded`、`ONECODE_ROLLBACK_ON_FAILURE=1`、OpenAI `tools`/`tool_calls` 透传（流式与非流式）、`read_task` 自动只读降权、多轮上下文注入、标准 OpenAI SSE 进度流，以及会话级无状态指令（`/help`、`/status`、`/runs`、`/inspect`、`/doctor`、`/verifiers`、`/verify`、`/use`、`/phased`、`/readonly`、`/run`、`/resume`）。
 
 ### 2. Verifier Policy, Bounded Runs & Ledger Audit / 策略门禁、断点续传与账本审计
 ```bash

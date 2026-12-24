@@ -34,6 +34,10 @@ class McpServerTests(unittest.TestCase):
             "onecode_doctor",
             "onecode_locate",
             "onecode_audit",
+            "onecode_inspect",
+            "onecode_verifier_presets",
+            "onecode_run_task",
+            "onecode_resume",
         ]
         self.assertEqual(names, expected)
         self.assertIsNone(handle_mcp_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
@@ -123,6 +127,11 @@ class McpServerTests(unittest.TestCase):
         self.assertIn("onecode", goose_cfg["extensions"])
         self.assertEqual(goose_cfg["extensions"]["onecode"]["type"], "stdio")
 
+        lc_cfg = generate_mcp_client_config("librechat")
+        self.assertEqual(lc_cfg["mcpServers"]["onecode"]["type"], "stdio")
+        self.assertTrue(lc_cfg["mcpServers"]["onecode"]["startup"])
+        self.assertTrue(lc_cfg["mcpServers"]["onecode"]["chatMenu"])
+
     def test_cli_mcp_config_output(self) -> None:
         from contextlib import redirect_stdout
         from onecode.cli import main
@@ -211,6 +220,146 @@ class McpServerTests(unittest.TestCase):
             self.assertEqual(audit_body["status"], "completed")
             self.assertEqual(audit_body["status_code"], 21)
             self.assertNotIn("zi" + "wei_governance", audit_body)
+
+    def test_new_mcp_tools_inspect_presets_verify_run_task_and_resume(self) -> None:
+        from onecode.kernel.verifier import VerifierResult
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            presets_msg = handle_mcp_message({
+                "jsonrpc": "2.0",
+                "id": 20,
+                "method": "tools/call",
+                "params": {"name": "onecode_verifier_presets", "arguments": {"workspace": str(workspace)}},
+            })
+            presets_body = json.loads(presets_msg["result"]["content"][0]["text"])
+            self.assertEqual(presets_body["status"], "completed")
+            self.assertFalse(presets_body["policy_present"])
+            self.assertTrue(any(p["id"] == "python-unittest" for p in presets_body["presets"]))
+
+            passed = VerifierResult(
+                id="python-unittest", status="passed", reason=None, failure_kind=None,
+                exit_code=0, duration_ms=5, stdout_tail="OK", stderr_tail="",
+                stdout_sha256="0" * 64, stderr_sha256="0" * 64, cwd=".", command=["python3", "-m", "unittest"],
+            )
+            with patch("onecode.kernel.verifier.run_verifier", return_value=passed):
+                ver_msg = handle_mcp_message({
+                    "jsonrpc": "2.0",
+                    "id": 21,
+                    "method": "tools/call",
+                    "params": {"name": "onecode_verify", "arguments": {"workspace": str(workspace), "verifier": "python-unittest"}},
+                })
+            ver_body = json.loads(ver_msg["result"]["content"][0]["text"])
+            self.assertEqual(ver_body["status"], "passed")
+            self.assertEqual(ver_body["verifier_id"], "python-unittest")
+
+            with patch("onecode.kernel.run_inspection.inspect_run", return_value=(0, {
+                "run_id": "r-100", "status": "completed", "delivery_status": "deliverable", "reason": None,
+            })):
+                insp_msg = handle_mcp_message({
+                    "jsonrpc": "2.0",
+                    "id": 22,
+                    "method": "tools/call",
+                    "params": {"name": "onecode_inspect", "arguments": {"workspace": str(workspace), "run_id": "r-100"}},
+                })
+            insp_body = json.loads(insp_msg["result"]["content"][0]["text"])
+            self.assertFalse(insp_msg["result"]["isError"])
+            self.assertEqual(insp_body["run_id"], "r-100")
+            self.assertEqual(insp_body["delivery_status"], "deliverable")
+
+            secret_key = "sk-mcp-secret-must-not-leak"
+            with patch.dict("os.environ", {
+                "ONECODE_ALLOWED_WORKSPACE_ROOTS": str(workspace),
+                "ONECODE_MODEL_PROVIDER": "chat",
+                "OPENAI_API_KEY": secret_key,
+            }, clear=True), patch(
+                "onecode.kernel.model_loop.run_model_task",
+                return_value={
+                    "run_id": "run-mcp-1", "status": "completed", "agent_mode": "phased_terminal",
+                    "delivery_status": "deliverable", "reason": "agent_finished", "turns_completed": 3,
+                    "modified_files": ["src/a.py"],
+                },
+            ) as run_model:
+                run_msg = handle_mcp_message({
+                    "jsonrpc": "2.0",
+                    "id": 23,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "onecode_run_task",
+                        "arguments": {
+                            "workspace": str(workspace),
+                            "task": "Fix src/a.py",
+                            "agent_mode": "phased_terminal",
+                            "execution_scope": "patch_guarded",
+                            "rollback_on_failure": True,
+                            "max_turns": 8,
+                            "verifier": "python-unittest",
+                        },
+                    },
+                })
+                run_text = run_msg["result"]["content"][0]["text"]
+                self.assertNotIn(secret_key, run_text)
+                self.assertFalse(run_msg["result"]["isError"])
+                kwargs = run_model.call_args.kwargs
+                self.assertEqual(kwargs["agent_mode"], "phased_terminal")
+                self.assertTrue(kwargs["phased"])
+                self.assertEqual(kwargs["execution_scope"], "patch_guarded")
+                self.assertEqual(kwargs["approval_mode"], "scoped_auto")
+                self.assertTrue(kwargs["rollback_on_failure"])
+                self.assertEqual(kwargs["max_turns"], 8)
+                self.assertEqual(kwargs["verifier_specs"][0].id, "python-unittest")
+
+                resume_msg = handle_mcp_message({
+                    "jsonrpc": "2.0",
+                    "id": 24,
+                    "method": "tools/call",
+                    "params": {"name": "onecode_resume", "arguments": {"workspace": str(workspace), "run_id": "run-mcp-1"}},
+                })
+                self.assertFalse(resume_msg["result"]["isError"])
+                self.assertEqual(run_model.call_args.kwargs["resume_from_run_id"], "run-mcp-1")
+
+                # Allowlist enforcement on workspace outside ONECODE_ALLOWED_WORKSPACE_ROOTS
+                with tempfile.TemporaryDirectory() as outside:
+                    denied = handle_mcp_message({
+                        "jsonrpc": "2.0",
+                        "id": 25,
+                        "method": "tools/call",
+                        "params": {"name": "onecode_run_task", "arguments": {"workspace": outside, "task": "edit"}},
+                    })
+                    self.assertTrue(denied["result"]["isError"])
+
+    def test_mcp_server_subprocess_stdio_round_trip(self) -> None:
+        import os
+        import subprocess
+        import sys
+
+        repo_root = Path(__file__).resolve().parents[1]
+        with tempfile.TemporaryDirectory() as tmp:
+            requests = [
+                {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}},
+                {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "onecode_doctor", "arguments": {}}},
+                {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "onecode_verifier_presets", "arguments": {"workspace": tmp}}},
+                {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "onecode_inspect", "arguments": {"workspace": tmp, "run_id": "missing-run"}}},
+            ]
+            stdin_data = "\n".join(json.dumps(r) for r in requests) + "\n"
+            env = {**os.environ, "PYTHONPATH": str(repo_root / "src"), "ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp}
+            completed = subprocess.run(
+                [sys.executable, "-m", "onecode.kernel.mcp_server"],
+                input=stdin_data,
+                text=True,
+                capture_output=True,
+                env=env,
+                timeout=30,
+                check=True,
+            )
+            responses = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
+            self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
+            self.assertEqual(len(responses[1]["result"]["tools"]), 10)
+            self.assertFalse(responses[2]["result"]["isError"])
+            self.assertFalse(responses[3]["result"]["isError"])
+            self.assertTrue(responses[4]["result"]["isError"])
 
 
 if __name__ == "__main__":

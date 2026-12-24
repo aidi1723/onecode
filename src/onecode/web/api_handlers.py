@@ -13,6 +13,17 @@ from collections.abc import Callable
 from typing import Any
 
 from onecode.web.responses import error_payload
+from onecode.web.chat_controls import (
+    direct_tool_chat_completion,
+    extract_conversation_overrides,
+    format_help_markdown,
+    format_verifiers_markdown,
+    format_verify_markdown,
+    parse_control_assignments,
+    parse_inline_task_command,
+    strip_control_turns_for_prompt,
+    tool_passthrough_stream_chunks,
+)
 from onecode.web.workspace import (
     require_allowed_workspace,
     workspace_from_request,
@@ -252,17 +263,25 @@ def _validate_web_execution_options(
     metadata: dict[str, Any],
     *,
     task_mode: str | None = None,
+    workspace: Path | None = None,
 ) -> tuple[dict[str, Any], int] | None:
     try:
         _resolve_web_agent_mode(metadata)
         _resolve_web_execution_scope(metadata, task_mode=task_mode)
         _resolve_web_approval_mode(metadata)
+        raw_verifier = metadata.get("verifier")
+        if workspace is not None and isinstance(raw_verifier, str) and raw_verifier.strip():
+            from onecode.kernel.verifier import resolve_verifier_specs
+
+            resolve_verifier_specs(workspace, raw_verifier.strip())
     except ValueError as exc:
         message = str(exc)
         if "approval_mode" in message:
             err_code = "invalid_approval_mode"
         elif "execution_scope" in message:
             err_code = "invalid_execution_scope"
+        elif "verifier" in message:
+            err_code = "invalid_verifier"
         else:
             err_code = "invalid_agent_mode"
         return error_payload(err_code, message), 400
@@ -292,7 +311,7 @@ def _build_conversation_task_prompt(
     if not isinstance(messages, list):
         return user_message
     entries: list[tuple[str, str]] = []
-    for message in messages:
+    for message in strip_control_turns_for_prompt(messages):
         if not isinstance(message, dict):
             continue
         role = message.get("role")
@@ -328,23 +347,31 @@ def _build_conversation_task_prompt(
     )
 
 
-def _format_slash_status(workspace: Path) -> str:
+def _format_slash_status(workspace: Path, overrides: dict[str, Any] | None = None) -> str:
     status = _bound("project_status_payload")(workspace)
     model_info = status.get("effective_model_config") if isinstance(status.get("effective_model_config"), dict) else {}
     latest = status.get("latest_run") if isinstance(status.get("latest_run"), dict) else None
     git_info = status.get("git") if isinstance(status.get("git"), dict) else {}
     verifier_info = status.get("verifier_policy") if isinstance(status.get("verifier_policy"), dict) else {}
-    active_mode = os.environ.get("ONECODE_AGENT_MODE", "").strip().lower() or "terminal"
-    active_approval = os.environ.get("ONECODE_APPROVAL_MODE", "").strip().lower() or "strict"
-    active_scope = os.environ.get("ONECODE_EXECUTION_SCOPE", "").strip().lower() or "full_terminal"
-    active_rollback = os.environ.get("ONECODE_ROLLBACK_ON_FAILURE", "").strip().lower() in {"1", "true", "yes", "on"}
+    active_overrides = overrides or {}
+    active_mode = active_overrides.get("agent_mode") or os.environ.get("ONECODE_AGENT_MODE", "").strip().lower() or "terminal"
+    active_approval = active_overrides.get("approval_mode") or os.environ.get("ONECODE_APPROVAL_MODE", "").strip().lower() or "strict"
+    active_scope = active_overrides.get("execution_scope") or os.environ.get("ONECODE_EXECUTION_SCOPE", "").strip().lower() or "full_terminal"
+    active_rollback = (
+        active_overrides["rollback_on_failure"]
+        if isinstance(active_overrides.get("rollback_on_failure"), bool)
+        else os.environ.get("ONECODE_ROLLBACK_ON_FAILURE", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    active_verifier = active_overrides.get("verifier") or "auto"
     lines = [
         "### OneCode 状态",
         f"- 工作区：`{status.get('workspace')}`",
         f"- Git 仓库：{'已初始化' if git_info.get('present') else '未初始化'} | Verifier 策略：{'已配置' if verifier_info.get('present') else '未配置'}",
-        f"- 运行默认：`agent_mode={active_mode}` | `approval_mode={active_approval}` | `execution_scope={active_scope}` | `rollback_on_failure={active_rollback}`",
+        f"- 运行默认：`agent_mode={active_mode}` | `approval_mode={active_approval}` | `execution_scope={active_scope}` | `rollback_on_failure={active_rollback}` | `verifier={active_verifier}`",
         f"- 模型配置：provider=`{model_info.get('provider')}` | model=`{model_info.get('model')}` | configured=`{model_info.get('configured')}`",
     ]
+    if active_overrides:
+        lines.append(f"- 会话覆盖：`{json.dumps(active_overrides, ensure_ascii=False, sort_keys=True)}`")
     if latest is not None:
         lines.append(
             f"- 最近运行：`{latest.get('run_id')}` | status=`{latest.get('status')}` | delivery=`{latest.get('delivery_status')}` | reason=`{latest.get('reason')}`"
@@ -415,10 +442,44 @@ def _format_slash_doctor() -> str:
     return "\n".join(lines)
 
 
+def _format_slash_use(workspace: Path, arg: str, overrides: dict[str, Any]) -> str:
+    if not arg:
+        if not overrides:
+            return "当前会话无覆盖参数。用法：`/use ws=/path mode=phased_terminal scope=patch_guarded verifier=python-unittest rollback=true turns=15`，或 `/use reset`。"
+        return "当前会话覆盖参数：\n```json\n" + json.dumps(overrides, ensure_ascii=False, indent=2, sort_keys=True) + "\n```"
+    if arg.lower() == "reset":
+        return "已重置本会话的 `/use` 覆盖参数，后续请求恢复默认环境配置。"
+    try:
+        updates = parse_control_assignments(arg)
+        target_ws = workspace
+        if isinstance(updates.get("workspace"), str):
+            target_ws = _bound("workspace_from_value")(updates["workspace"])
+            updates["workspace"] = str(target_ws)
+        if isinstance(updates.get("verifier"), str):
+            from onecode.kernel.verifier import resolve_verifier_specs
+
+            resolve_verifier_specs(target_ws, updates["verifier"])
+    except ValueError as exc:
+        return f"覆盖参数无效：`{exc}`"
+    merged = dict(overrides)
+    for key, value in updates.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return (
+        "已在本会话应用覆盖参数（仅影响当前对话历史，不改动全局配置）：\n```json\n"
+        + json.dumps(merged, ensure_ascii=False, indent=2, sort_keys=True)
+        + "\n```"
+    )
+
+
 def _handle_chat_slash_command(
     user_message: str,
     workspace: Path,
     model: str,
+    *,
+    overrides: dict[str, Any] | None = None,
 ) -> tuple[dict[str, Any], int] | None:
     stripped = user_message.strip()
     if not stripped.startswith("/"):
@@ -427,24 +488,21 @@ def _handle_chat_slash_command(
     cmd = parts[0].lower()
     arg = parts[1].strip() if len(parts) > 1 else ""
     if cmd == "/help":
-        content = "\n".join([
-            "### OneCode 聊天指令",
-            "- `/help` — 查看可用指令与当前模式说明",
-            "- `/status` — 查看工作区、模型配置（脱敏）、默认模式与最近运行",
-            "- `/runs` — 查看最近 10 条运行记录",
-            "- `/inspect <run_id>` — 查看指定运行的验证与证据摘要",
-            "- `/doctor` — 运行本地环境与安全边界诊断",
-            "",
-            "提示：只读请求自动收紧为 `read_only`；写盘/执行受 `ONECODE_APPROVAL_MODE`、`ONECODE_EXECUTION_SCOPE` 与 `ONECODE_ROLLBACK_ON_FAILURE` 控制。",
-        ])
+        content = format_help_markdown()
     elif cmd == "/status":
-        content = _format_slash_status(workspace)
+        content = _format_slash_status(workspace, overrides=overrides)
     elif cmd == "/runs":
         content = _format_slash_runs(workspace)
     elif cmd == "/inspect":
         content = _format_slash_inspect(workspace, arg)
     elif cmd == "/doctor":
         content = _format_slash_doctor()
+    elif cmd == "/verifiers":
+        content = format_verifiers_markdown(workspace)
+    elif cmd == "/verify":
+        content = format_verify_markdown(workspace, arg)
+    elif cmd == "/use":
+        content = _format_slash_use(workspace, arg, overrides or {})
     else:
         return None
     return chat_completion_payload(content, model, {"status": "completed", "run_id": None}, "command"), 200
@@ -472,6 +530,13 @@ def _web_terminal_kwargs(
         "rollback_on_failure": rollback_on_failure,
         "sandbox_config": SandboxConfig(workspace=workspace, workspace_read_only=(scope == "read_only")),
     }
+    raw_verifier = metadata.get("verifier")
+    if isinstance(raw_verifier, str) and raw_verifier.strip():
+        from onecode.kernel.verifier import resolve_verifier_specs
+
+        specs = resolve_verifier_specs(workspace, raw_verifier.strip())
+        if specs:
+            kwargs["verifier_specs"] = specs
     raw_max_turns = metadata.get("max_turns")
     if not isinstance(raw_max_turns, bool) and isinstance(raw_max_turns, (int, str)):
         try:
@@ -494,7 +559,7 @@ def _prepare_web_run_call(
     task_mode: str | None = None,
     messages: Any = None,
 ) -> tuple[str | None, dict[str, Any] | None, tuple[dict[str, Any], int] | None]:
-    invalid = _validate_web_execution_options(metadata, task_mode=task_mode)
+    invalid = _validate_web_execution_options(metadata, task_mode=task_mode, workspace=workspace)
     if invalid is not None:
         return None, None, invalid
     agent_mode = _resolve_web_agent_mode(metadata)
@@ -1050,6 +1115,140 @@ def _normalize_web_failure_reason(result: dict[str, Any]) -> str | None:
     return "model_provider_timeout" if ("timed out" in error_text or "timeout" in error_text) else "model_provider_error"
 
 
+def _resolve_web_model_and_timeout(model: str) -> tuple[Any, float, tuple[dict[str, Any], int] | None]:
+    try:
+        timeout = model_timeout_seconds_from_env()
+    except ValueError as exc:
+        return None, 0.0, (error_payload("invalid_model_timeout", str(exc)), 503)
+    try:
+        stored_config = _bound("read_model_config")(include_secret=True)
+        effective_model = resolve_effective_model_config(
+            os.environ, stored_config, model=None if model == DEFAULT_MODEL_ID else model,
+        )
+    except ValueError as exc:
+        return None, 0.0, (error_payload("invalid_model_config", str(exc)), 503)
+    return effective_model, timeout, None
+
+
+def _handle_tool_passthrough(body: dict[str, Any], model: str) -> tuple[dict[str, Any], int]:
+    effective_model, timeout, err = _resolve_web_model_and_timeout(model)
+    if err is not None:
+        return err
+    try:
+        payload = direct_tool_chat_completion(
+            body,
+            model=effective_model.model,
+            provider_kind=effective_model.provider,
+            endpoint=effective_model.endpoint,
+            api_key=effective_model.api_key,
+            timeout_seconds=timeout,
+        )
+    except (TimeoutError, ModelProviderTimeout):
+        return error_payload("model_provider_timeout", "tool chat request timed out"), 504
+    except MissingModelApiKey as exc:
+        return error_payload("model_configuration_missing", str(exc)), 503
+    except ModelProviderError as exc:
+        return error_payload("model_provider_error", str(exc)), 502
+    return payload, 200
+
+
+def _handle_chat_resume_command(
+    user_message: str,
+    workspace: Path,
+    metadata: dict[str, Any],
+    model: str,
+    on_turn: Callable[[dict[str, Any]], None] | None = None,
+) -> tuple[dict[str, Any], int] | None:
+    stripped = user_message.strip()
+    if not stripped.startswith("/"):
+        return None
+    parts = stripped.split(maxsplit=2)
+    if parts[0].lower() != "/resume":
+        return None
+    if len(parts) < 2 or not parts[1].strip():
+        return chat_completion_payload("用法：`/resume <run_id> [说明]`", model, {"status": "completed", "run_id": None}, "command"), 200
+    try:
+        target_run_id = _bound("validate_run_id")(parts[1].strip())
+    except ValueError as exc:
+        return chat_completion_payload(f"运行 ID 无效：`{exc}`", model, {"status": "halted", "run_id": None}, "command"), 200
+    resume_msg = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else f"继续运行 {target_run_id}"
+    effective_model, timeout, err = _resolve_web_model_and_timeout(model)
+    if err is not None:
+        return err
+    task_to_run, run_extras, early = _prepare_web_run_call(resume_msg, workspace, metadata, model=model, is_resume=True)
+    if early is not None or task_to_run is None or run_extras is None:
+        return early  # type: ignore[return-value]
+    try:
+        result = _bound("run_model_task")(
+            task_to_run,
+            workspace=workspace,
+            run_id=None,
+            resume_from_run_id=target_run_id,
+            http_timeout_seconds=timeout,
+            model=effective_model.model,
+            api_key=effective_model.api_key,
+            provider_kind=effective_model.provider,
+            endpoint=effective_model.endpoint,
+            require_explicit_approval=True,
+            on_turn=on_turn,
+            **run_extras,
+        )
+    except (TimeoutError, ModelProviderTimeout):
+        return error_payload("model_provider_timeout", "model request timed out"), 504
+    except MissingModelApiKey as exc:
+        return error_payload("model_configuration_missing", str(exc)), 503
+    except ModelProviderError as exc:
+        return error_payload("model_provider_error", str(exc)), 502
+    return chat_completion_payload(format_run_result(result, "model"), model, result, "model"), 200
+
+
+def _resolve_chat_request_context(
+    body: dict[str, Any],
+    user_message: str,
+    model: str,
+    on_turn: Callable[[dict[str, Any]], None] | None,
+) -> tuple[str, Path, dict[str, Any], str | None, tuple[dict[str, Any], int] | None]:
+    raw_metadata = body.get("metadata")
+    base_metadata: dict[str, Any] = dict(raw_metadata) if isinstance(raw_metadata, dict) else {}
+    explicit_mode = base_metadata.get("onecode_mode") if isinstance(base_metadata.get("onecode_mode"), str) else None
+    conv_overrides = extract_conversation_overrides(body.get("messages")) if explicit_mode is None else {}
+    effective_metadata = {**conv_overrides, **base_metadata}
+    try:
+        workspace = workspace_from_request({**body, "metadata": effective_metadata})
+    except ValueError as exc:
+        return user_message, Path("."), effective_metadata, None, (error_payload("invalid_workspace", str(exc)), 400)
+    approval_message = parse_approval_message(user_message)
+    if approval_message is not None:
+        plan_id, approved = approval_message
+        result, status_code = handle_onecode_plan_approval(plan_id, {"workspace": str(workspace), "approved": approved}, on_turn=on_turn)
+        if status_code != 200:
+            return user_message, workspace, effective_metadata, None, (result, status_code)
+        return user_message, workspace, effective_metadata, None, (chat_completion_payload(format_run_result(result, "approval"), model, result, "approval"), 200)
+    if explicit_mode is None and isinstance(body.get("tools"), list) and len(body["tools"]) > 0:
+        return user_message, workspace, effective_metadata, None, _handle_tool_passthrough(body, model)
+    forced_mode: str | None = None
+    if explicit_mode is None:
+        resume_response = _handle_chat_resume_command(user_message, workspace, effective_metadata, model, on_turn=on_turn)
+        if resume_response is not None:
+            return user_message, workspace, effective_metadata, None, resume_response
+        slash_response = _handle_chat_slash_command(user_message, workspace, model, overrides=conv_overrides)
+        if slash_response is not None:
+            return user_message, workspace, effective_metadata, None, slash_response
+        try:
+            inline = parse_inline_task_command(user_message)
+        except ValueError as exc:
+            return user_message, workspace, effective_metadata, None, (chat_completion_payload(str(exc), model, {"status": "halted", "run_id": None}, "command"), 200)
+        if inline is not None:
+            user_message, inline_overrides, forced_mode = inline
+            effective_metadata = {**effective_metadata, **inline_overrides}
+            if isinstance(inline_overrides.get("workspace"), str):
+                try:
+                    workspace = _bound("workspace_from_value")(inline_overrides["workspace"])
+                except ValueError as exc:
+                    return user_message, workspace, effective_metadata, None, (error_payload("invalid_workspace", str(exc)), 400)
+    return user_message, workspace, effective_metadata, forced_mode, None
+
+
 def handle_chat_completion(
     body: dict[str, Any],
     on_turn: Callable[[dict[str, Any]], None] | None = None,
@@ -1057,50 +1256,23 @@ def handle_chat_completion(
     user_message = latest_user_message(body.get("messages"))
     if user_message.strip() == "":
         return error_payload("invalid_request", "messages must include a user message"), 400
-
-    try:
-        workspace = workspace_from_request(body)
-    except ValueError as exc:
-        return error_payload("invalid_workspace", str(exc)), 400
     model = str(body.get("model") or DEFAULT_MODEL_ID)
-    approval_message = parse_approval_message(user_message)
-    if approval_message is not None:
-        plan_id, approved = approval_message
-        result, status_code = handle_onecode_plan_approval(
-            plan_id,
-            {"workspace": str(workspace), "approved": approved},
-            on_turn=on_turn,
-        )
-        if status_code != 200:
-            return result, status_code
-        return chat_completion_payload(format_run_result(result, "approval"), model, result, "approval"), 200
-    raw_metadata = body.get("metadata")
-    metadata: dict[str, Any] = raw_metadata if isinstance(raw_metadata, dict) else {}
+    user_message, workspace, metadata, forced_mode, early = _resolve_chat_request_context(body, user_message, model, on_turn)
+    if early is not None:
+        return early
     explicit_mode = metadata.get("onecode_mode") if isinstance(metadata.get("onecode_mode"), str) else None
-    if explicit_mode is None:
-        slash_response = _handle_chat_slash_command(user_message, workspace, model)
-        if slash_response is not None:
-            return slash_response
     try:
-        task_mode = classify_task(user_message, explicit_mode=explicit_mode)
+        task_mode = forced_mode or classify_task(user_message, explicit_mode=explicit_mode)
     except ValueError as exc:
         return error_payload("invalid_task_mode", str(exc)), 400
-    if explicit_mode is None and _is_title_generation_request(body.get("messages")):
+    if explicit_mode is None and forced_mode is None and _is_title_generation_request(body.get("messages")):
         task_mode = "chat"
-    invalid_options = _validate_web_execution_options(metadata, task_mode=task_mode)
+    invalid_options = _validate_web_execution_options(metadata, task_mode=task_mode, workspace=workspace)
     if invalid_options is not None:
         return invalid_options
-    try:
-        model_timeout_seconds = model_timeout_seconds_from_env()
-    except ValueError as exc:
-        return error_payload("invalid_model_timeout", str(exc)), 503
-    try:
-        stored_config = _bound("read_model_config")(include_secret=True)
-        effective_model = resolve_effective_model_config(
-            os.environ, stored_config, model=None if model == DEFAULT_MODEL_ID else model,
-        )
-    except ValueError as exc:
-        return error_payload("invalid_model_config", str(exc)), 503
+    effective_model, model_timeout_seconds, err = _resolve_web_model_and_timeout(model)
+    if err is not None:
+        return err
     execution_model = effective_model.model
     provider_kind = effective_model.provider
     endpoint = effective_model.endpoint
@@ -1266,6 +1438,12 @@ def stream_chat_completion(
         if started:
             write(_sse_bytes(_stream_error_chunk(payload, status, stream_id=stream_id, created=created, model=model)))
             write(b"data: [DONE]\n\n")
+        return payload, status
+    onecode_meta = payload.get("onecode")
+    if isinstance(onecode_meta, dict) and onecode_meta.get("mode") == "tool_passthrough":
+        for chunk in tool_passthrough_stream_chunks(payload):
+            write(_sse_bytes(chunk))
+        write(b"data: [DONE]\n\n")
         return payload, status
     write(_sse_bytes(content_chunk(payload, prefix="\n---\n" if started else "", include_role=not started)))
     write(_sse_bytes(stop_chunk(payload)))

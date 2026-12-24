@@ -9,6 +9,7 @@ import sys
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from collections.abc import Sequence
 from typing import Any, Literal
 
 from onecode.kernel.sandbox import (
@@ -951,6 +952,44 @@ def validate_selected_verifiers(workspace: Path, policy: VerifierPolicy, verifie
     for spec in specs:
         resolve_verifier_cwd(workspace, spec.cwd)
     return specs
+
+
+def resolve_verifier_specs(
+    workspace: Path,
+    verifier_ids: str | Sequence[str] | None,
+) -> tuple[VerifierSpec, ...] | None:
+    if verifier_ids is None:
+        return None
+    if isinstance(verifier_ids, str):
+        raw_items = [item.strip() for item in verifier_ids.split(",")]
+    else:
+        raw_items = [str(item).strip() for item in verifier_ids if isinstance(item, str)]
+    ids = [item for item in raw_items if item and item.lower() != "none"]
+    if not ids:
+        return None
+    policy_path = workspace / DEFAULT_VERIFIER_POLICY_PATH
+    policy: VerifierPolicy | None = load_verifier_policy(policy_path) if policy_path.is_file() else None
+    resolved: list[VerifierSpec] = []
+    seen: set[str] = set()
+    for vid in ids:
+        if vid in seen:
+            continue
+        if policy is not None and vid in policy.specs:
+            spec = validate_selected_verifiers(workspace, policy, [vid])[0]
+        elif vid in VERIFIER_POLICY_PRESETS:
+            preset: dict[str, Any] = VERIFIER_POLICY_PRESETS[vid]
+            spec = VerifierSpec(
+                id=str(preset["id"]),
+                command=list(preset["command"]),
+                cwd=str(preset["cwd"]),
+                timeout_ms=int(preset["timeout_ms"]),
+            )
+            resolve_verifier_cwd(workspace, spec.cwd)
+        else:
+            raise ValueError(f"unknown verifier: {vid}")
+        resolved.append(spec)
+        seen.add(vid)
+    return tuple(resolved) if resolved else None
 
 
 def targeted_test_for_path(workspace: Path, modified_path: str) -> str | None:

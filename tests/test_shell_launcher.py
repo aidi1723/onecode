@@ -138,21 +138,35 @@ class ShellLauncherConfigTests(unittest.TestCase):
 
             self.assertIn("maxRetries: 0", path.read_text(encoding="utf-8"))
 
-    def test_runtime_config_keeps_librechat_execution_off(self):
+    def test_runtime_config_enables_onecode_mcp_and_native_tool_approval(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = build_runtime_config(
                 shell_config(runtime_state_root=Path(tmp) / "state")
             )
             text = path.read_text(encoding="utf-8")
         self.assertIn("version: 1.3.19", text)
+        self.assertIn("projects:", text)
+        self.assertIn("toolCallPreviews:", text)
         self.assertIn("maxRetries: 0", text)
         self.assertIn("titleConvo: false", text)
         self.assertNotIn("titleConvo: true", text)
         self.assertNotIn("titleModel:", text)
         self.assertIn("summarize: false", text)
-        self.assertIn("agents:\n    use: false", text)
+        self.assertIn("agents:\n    use: true", text)
         self.assertIn("prompts:\n    use: false", text)
         self.assertIn("marketplace:\n    use: false", text)
+        self.assertIn("mcpServers:\n  onecode:", text)
+        self.assertIn("capabilities: ['tools', 'ask_user_question', 'tool_intents']", text)
+        self.assertNotIn("execute_code", text)
+        self.assertNotIn("web_search", text)
+        self.assertNotIn("file_search", text)
+        self.assertIn("toolApproval:", text)
+        self.assertIn("enabled: true", text)
+        self.assertIn("allowAlways: false", text)
+        self.assertIn("mcp:onecode:onecode_doctor", text)
+        self.assertIn("mcp:onecode:onecode_run_task", text)
+        self.assertIn("mcp:onecode:onecode_resume", text)
+        self.assertIn("checkpointer:\n      type: mongo", text)
         lowered = text.lower()
         for banned in ("scheduled", "programmatic", "background"):
             self.assertNotIn(banned, lowered)
@@ -354,9 +368,15 @@ class ShellLauncherConfigTests(unittest.TestCase):
 
             self.assertEqual(env["APP_TITLE"], "OneCode")
             self.assertEqual(env["CUSTOM_FOOTER"], "OneCode")
-            self.assertEqual(env["ENDPOINTS"], "custom")
+            self.assertEqual(env["ENDPOINTS"], "custom,agents")
             self.assertEqual(env["ONECODE_API_BASE_URL"], "http://127.0.0.1:18080/v1")
             self.assertEqual(env["ONECODE_API_TOKEN"], "test-token")
+            self.assertEqual(env["ONECODE_PYTHONPATH"], str(Path(tmp) / "one code" / "src"))
+            self.assertEqual(env["ONECODE_WORKSPACE_ROOT"], str(Path(tmp) / "workspace"))
+            self.assertEqual(env["ONECODE_APPROVAL_MODE"], "scoped_auto")
+            self.assertEqual(env["ONECODE_EXECUTION_SCOPE"], "patch_guarded")
+            self.assertEqual(env["ONECODE_ROLLBACK_ON_FAILURE"], "1")
+            self.assertEqual(env["ONECODE_STREAM_CHAT"], "1")
             self.assertEqual(env["MONGO_URI"], "mongodb://127.0.0.1:37017/LibreChat")
             self.assertEqual(env["ALLOW_REGISTRATION"], "false")
             self.assertEqual(env["ALLOW_EMAIL_LOGIN"], "true")
@@ -560,7 +580,7 @@ class ShellLauncherConfigTests(unittest.TestCase):
             self.assertIn("localhost:18080", text)
             self.assertIn("baseURL: '${ONECODE_API_BASE_URL}'", text)
 
-    def test_runtime_config_has_only_the_onecode_endpoint(self):
+    def test_runtime_config_has_only_the_onecode_custom_endpoint_and_guarded_agents(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = build_runtime_config(
                 shell_config(runtime_state_root=Path(tmp) / "state")
@@ -568,7 +588,8 @@ class ShellLauncherConfigTests(unittest.TestCase):
             text = path.read_text(encoding="utf-8")
         self.assertEqual(text.count("baseURL:"), 1)
         self.assertIn("name: 'OneCode'", text)
-        self.assertNotIn("\n  agents:", text.split("endpoints:")[1])
+        self.assertIn("\n  agents:", text.split("endpoints:")[1])
+        self.assertIn("capabilities: ['tools', 'ask_user_question', 'tool_intents']", text)
 
     def test_shell_status_reports_down_when_services_are_unreachable(self):
         with tempfile.TemporaryDirectory() as tmp:

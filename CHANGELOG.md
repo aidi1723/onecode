@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.7.0] - 2026-12-24
+
+### Added
+- **10-Tool OneCode MCP Server (`src/onecode/kernel/mcp_server.py`)**: Expanded from 6 to 10 stdio JSON-RPC tools with `onecode_inspect`, `onecode_verifier_presets`, `onecode_run_task`, `onecode_resume`, and named-verifier support on `onecode_verify` (backed by shared `resolve_verifier_specs` in `src/onecode/kernel/verifier.py`). Enforces `ONECODE_ALLOWED_WORKSPACE_ROOTS`, redacts credentials, and adds `generate_mcp_client_config("librechat")`.
+- **LibreChat `v0.8.9` Native `toolApproval` Popup Integration (`src/onecode/shell_launcher.py`)**: Switched `ENDPOINTS` to `custom,agents`, wired `mcpServers.onecode` (`stdio`), `projects`, `toolCallPreviews`, locked-down `endpoints.agents.capabilities: ['tools', 'ask_user_question', 'tool_intents']`, `toolApproval` (`enabled: true`, read-only `allow`, mutating `ask`, `allowAlways: false`), and durable `checkpointer: mongo`.
+- **OpenAI `tools` / `tool_calls` Passthrough (`src/onecode/web/chat_controls.py`, `api_handlers.py`)**: Forwards `tools`, `tool_choice`, `tool_calls`, and `role: "tool"` messages (both non-streaming and SSE streaming) through `/v1/chat/completions` so LibreChat Agents run through OneCode without exposing upstream API keys.
+- **Stateless Per-Conversation Dynamic Controls (`src/onecode/web/chat_controls.py`)**: Added `/use` (`/use reset`, `/use ws=... mode=... scope=... approval=... rollback=... turns=... verifier=...`), `/verifiers`, `/verify [id]`, `/phased <task>`, `/readonly <question>`, `/run key=value ... -- <task>`, and `/resume <run_id> [message]`, strictly enforcing `ONECODE_ALLOWED_WORKSPACE_ROOTS` and zero cross-conversation state leakage.
+- **Tests**: Added subprocess MCP stdio round-trip and 10-tool tests in `tests/test_mcp_server.py`, updated `tests/test_shell_launcher.py`, and added `tests/test_web_chat_controls_and_tools.py`.
+
 ## [1.6.1] - 2026-12-24
 
 ### Fixed & Improved

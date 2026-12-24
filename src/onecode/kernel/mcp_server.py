@@ -6,6 +6,7 @@ newline-delimited JSON-RPC 2.0.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import sys
 from typing import Any
@@ -35,10 +36,13 @@ _TOOLS = (
     },
     {
         "name": "onecode_verify",
-        "description": "Run the workspace unittest suite through the OneCode verifier.",
+        "description": "Run the workspace unittest suite or a named verifier preset/policy through the OneCode verifier.",
         "inputSchema": {
             "type": "object",
-            "properties": {"workspace": {"type": "string"}},
+            "properties": {
+                "workspace": {"type": "string"},
+                "verifier": {"type": "string"},
+            },
             "required": ["workspace"],
         },
     },
@@ -74,6 +78,63 @@ _TOOLS = (
                 "status_code": {"type": "integer"},
             },
             "required": ["workspace"],
+        },
+    },
+    {
+        "name": "onecode_inspect",
+        "description": "Inspect a specific OneCode run's status, delivery verdict, verification receipts, and rollback state.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "run_id": {"type": "string"},
+            },
+            "required": ["workspace", "run_id"],
+        },
+    },
+    {
+        "name": "onecode_verifier_presets",
+        "description": "List built-in verifier presets and workspace verifier policy IDs.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {"workspace": {"type": "string"}},
+            "required": ["workspace"],
+        },
+    },
+    {
+        "name": "onecode_run_task",
+        "description": "Execute a bounded autonomous OneCode coding or inspection task in the workspace with guardrails and rollback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "task": {"type": "string"},
+                "agent_mode": {"type": "string", "enum": ["terminal", "phased_terminal", "classic"]},
+                "execution_scope": {"type": "string", "enum": ["read_only", "patch_guarded", "full_terminal"]},
+                "rollback_on_failure": {"type": "boolean"},
+                "max_turns": {"type": "integer", "minimum": 1, "maximum": 50},
+                "verifier": {"type": "string"},
+                "run_id": {"type": "string"},
+            },
+            "required": ["workspace", "task"],
+        },
+    },
+    {
+        "name": "onecode_resume",
+        "description": "Resume a prior OneCode run inside the workspace with guardrails and rollback.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "run_id": {"type": "string"},
+                "message": {"type": "string"},
+                "agent_mode": {"type": "string", "enum": ["terminal", "phased_terminal", "classic"]},
+                "execution_scope": {"type": "string", "enum": ["read_only", "patch_guarded", "full_terminal"]},
+                "rollback_on_failure": {"type": "boolean"},
+                "max_turns": {"type": "integer", "minimum": 1, "maximum": 50},
+                "verifier": {"type": "string"},
+            },
+            "required": ["workspace", "run_id"],
         },
     },
 )
@@ -139,7 +200,13 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
     if name == "onecode_sandbox":
         return _text(_sandbox(workspace))
     if name == "onecode_verify":
-        return _text(_verify(workspace))
+        raw_verifier = arguments.get("verifier")
+        verifier_id = raw_verifier.strip() if isinstance(raw_verifier, str) and raw_verifier.strip() else None
+        try:
+            verified = _verify(workspace, verifier=verifier_id)
+        except ValueError as exc:
+            return _text({"status": "failed", "reason": str(exc), "workspace": str(workspace)}, is_error=True)
+        return _text(verified, is_error=verified.get("status") == "failed")
     if name == "onecode_locate":
         tb = str(arguments.get("traceback") or "")
         symbol = str(arguments.get("symbol") or "").strip()
@@ -152,6 +219,14 @@ def _call_tool(params: dict[str, Any]) -> dict[str, Any]:
         status_code = int(raw_code) if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
         audit = _audit(workspace, status_code=status_code)
         return _text(audit, is_error=audit["status"] == "failed")
+    if name == "onecode_inspect":
+        return _handle_inspect(workspace, arguments)
+    if name == "onecode_verifier_presets":
+        return _text(_verifier_presets(workspace))
+    if name == "onecode_run_task":
+        return _handle_run_task(workspace, arguments, is_resume=False)
+    if name == "onecode_resume":
+        return _handle_run_task(workspace, arguments, is_resume=True)
     return _text({"status": "failed", "reason": "unknown_tool"}, is_error=True)
 
 
@@ -189,12 +264,31 @@ def _sandbox(workspace: Path) -> dict[str, Any]:
     return {"status": result.get("status"), "reason": result.get("reason"), "workspace": str(workspace)}
 
 
-def _verify(workspace: Path) -> dict[str, Any]:
+def _verify(workspace: Path, verifier: str | None = None) -> dict[str, Any]:
+    from onecode.kernel.sandbox import SandboxConfig
+    from onecode.kernel.verifier import VerifierSpec, resolve_verifier_specs, run_verifier
+
+    if verifier is not None:
+        specs = resolve_verifier_specs(workspace, verifier)
+        if not specs:
+            return {"status": "skipped", "reason": "verifier_not_selected", "workspace": str(workspace)}
+        spec = specs[0]
+        checked = run_verifier(
+            workspace,
+            spec,
+            sandbox_config=SandboxConfig(workspace=workspace, timeout_seconds=60),
+        )
+        return {
+            "status": checked.status,
+            "reason": checked.reason,
+            "verifier_id": checked.id,
+            "exit_code": checked.exit_code,
+            "stdout_tail": checked.stdout_tail[-1000:],
+            "stderr_tail": checked.stderr_tail[-1000:],
+            "workspace": str(workspace),
+        }
     if not (workspace / "tests").is_dir():
         return {"status": "skipped", "reason": "tests_absent", "workspace": str(workspace)}
-    from onecode.kernel.sandbox import SandboxConfig
-    from onecode.kernel.verifier import VerifierSpec, run_verifier
-
     checked = run_verifier(
         workspace,
         VerifierSpec(
@@ -206,6 +300,163 @@ def _verify(workspace: Path) -> dict[str, Any]:
         sandbox_config=SandboxConfig(workspace=workspace, timeout_seconds=60),
     )
     return {"status": checked.status, "reason": checked.reason, "workspace": str(workspace)}
+
+
+_ALLOWED_MCP_AGENT_MODES = frozenset({"terminal", "phased_terminal", "classic"})
+_ALLOWED_MCP_SCOPES = frozenset({"read_only", "patch_guarded", "full_terminal"})
+
+
+def _verifier_presets(workspace: Path) -> dict[str, Any]:
+    from onecode.kernel.verifier import DEFAULT_VERIFIER_POLICY_PATH, load_verifier_policy, verifier_policy_presets_summary
+
+    summary = verifier_policy_presets_summary()
+    policy_path = workspace / DEFAULT_VERIFIER_POLICY_PATH
+    policy_present = policy_path.is_file()
+    policy_verifiers: list[str] = []
+    if policy_present:
+        try:
+            policy = load_verifier_policy(policy_path)
+            policy_verifiers = sorted(policy.specs.keys())
+        except (OSError, ValueError):
+            policy_verifiers = []
+    return {
+        "status": "completed",
+        "workspace": str(workspace),
+        "presets": summary.get("presets", []),
+        "policy_present": policy_present,
+        "policy_verifiers": policy_verifiers,
+    }
+
+
+def _compact_verifier_items(raw_items: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw_items, list):
+        return []
+    compact: list[dict[str, Any]] = []
+    for item in raw_items:
+        if not isinstance(item, dict):
+            continue
+        compact.append({
+            "id": item.get("id"),
+            "status": item.get("status"),
+            "reason": item.get("reason"),
+            "exit_code": item.get("exit_code"),
+            "stderr_tail": str(item.get("stderr_tail") or "")[-400:],
+        })
+    return compact
+
+
+def _compact_mcp_run_summary(workspace: Path, result: dict[str, Any]) -> dict[str, Any]:
+    from onecode.kernel.shell_projection import attach_shell_projection
+
+    projected = attach_shell_projection(result)
+    modified = result.get("modified_files")
+    modified_list = [str(p) for p in modified if isinstance(p, str)][:50] if isinstance(modified, list) else []
+    return {
+        "status": result.get("status"),
+        "run_id": result.get("run_id"),
+        "agent_mode": result.get("agent_mode"),
+        "delivery_status": result.get("delivery_status"),
+        "reason": result.get("reason"),
+        "detail": result.get("detail"),
+        "turns_completed": result.get("turns_completed"),
+        "modified_files": modified_list,
+        "verifier_results": _compact_verifier_items(result.get("verifier_results")),
+        "rollback": result.get("rollback") if isinstance(result.get("rollback"), dict) else None,
+        "shell_projection": projected.get("shell_projection"),
+        "workspace": str(workspace),
+    }
+
+
+def _handle_inspect(workspace: Path, arguments: dict[str, Any]) -> dict[str, Any]:
+    from onecode.kernel.run_id import validate_run_id
+    from onecode.kernel.run_inspection import inspect_run
+
+    raw_run_id = arguments.get("run_id")
+    if not isinstance(raw_run_id, str) or not raw_run_id.strip():
+        return _text({"status": "failed", "reason": "invalid_run_id", "detail": "run_id is required"}, is_error=True)
+    try:
+        run_id = validate_run_id(raw_run_id.strip())
+    except ValueError as exc:
+        return _text({"status": "failed", "reason": "invalid_run_id", "detail": str(exc)}, is_error=True)
+    exit_code, result = inspect_run(workspace, run_id)
+    summary = _compact_mcp_run_summary(workspace, result if isinstance(result, dict) else {"run_id": run_id})
+    summary["exit_code"] = exit_code
+    return _text(summary, is_error=exit_code != 0)
+
+
+def _handle_run_task(workspace: Path, arguments: dict[str, Any], *, is_resume: bool) -> dict[str, Any]:
+    from onecode.kernel.effective_model_config import model_timeout_seconds_from_env, resolve_effective_model_config
+    from onecode.kernel.model_config import read_model_config
+    from onecode.kernel.model_loop import run_model_task
+    from onecode.kernel.model_provider import MissingModelApiKey, ModelProviderError
+    from onecode.kernel.run_id import RunIdConflict, validate_optional_run_id, validate_run_id
+    from onecode.kernel.sandbox import SandboxConfig
+    from onecode.kernel.verifier import resolve_verifier_specs
+
+    try:
+        agent_mode = str(arguments.get("agent_mode") or os.environ.get("ONECODE_AGENT_MODE") or "terminal").strip().lower()
+        if agent_mode not in _ALLOWED_MCP_AGENT_MODES:
+            raise ValueError(f"unsupported agent_mode: {agent_mode}")
+        scope = str(
+            arguments.get("execution_scope") or os.environ.get("ONECODE_EXECUTION_SCOPE") or "patch_guarded"
+        ).strip().lower()
+        if scope not in _ALLOWED_MCP_SCOPES:
+            raise ValueError(f"unsupported execution_scope: {scope}")
+        raw_rollback = arguments.get("rollback_on_failure", True)
+        if not isinstance(raw_rollback, bool):
+            raise ValueError("rollback_on_failure must be a boolean")
+        raw_turns = arguments.get("max_turns")
+        max_turns: int | None = None
+        if raw_turns is not None:
+            if isinstance(raw_turns, bool) or not isinstance(raw_turns, int) or not 1 <= raw_turns <= 50:
+                raise ValueError("max_turns must be an integer between 1 and 50")
+            max_turns = raw_turns
+        raw_verifier = arguments.get("verifier")
+        verifier_specs = resolve_verifier_specs(workspace, raw_verifier if isinstance(raw_verifier, str) else None)
+        if is_resume:
+            raw_rid = arguments.get("run_id")
+            if not isinstance(raw_rid, str) or not raw_rid.strip():
+                raise ValueError("run_id is required")
+            resume_run_id = validate_run_id(raw_rid.strip())
+            new_run_id = None
+            raw_msg = arguments.get("message")
+            task = raw_msg.strip() if isinstance(raw_msg, str) and raw_msg.strip() else f"继续运行 {resume_run_id}"
+        else:
+            raw_task = arguments.get("task")
+            if not isinstance(raw_task, str) or not raw_task.strip():
+                raise ValueError("task is required")
+            task = raw_task.strip()
+            raw_rid = arguments.get("run_id")
+            new_run_id = validate_optional_run_id(raw_rid.strip() if isinstance(raw_rid, str) and raw_rid.strip() else None)
+            resume_run_id = None
+        effective_model = resolve_effective_model_config(os.environ, read_model_config(include_secret=True))
+        timeout_seconds = model_timeout_seconds_from_env()
+        approval_mode = os.environ.get("ONECODE_APPROVAL_MODE", "").strip().lower() or "scoped_auto"
+        if approval_mode not in {"strict", "scoped_auto"}:
+            approval_mode = "scoped_auto"
+        result = run_model_task(
+            task,
+            workspace=workspace,
+            run_id=new_run_id,
+            resume_from_run_id=resume_run_id,
+            model=effective_model.model,
+            api_key=effective_model.api_key,
+            provider_kind=effective_model.provider,
+            endpoint=effective_model.endpoint,
+            http_timeout_seconds=timeout_seconds,
+            approval_mode=approval_mode,
+            agent_mode=agent_mode,
+            phased=(agent_mode == "phased_terminal"),
+            execution_scope=scope,
+            rollback_on_failure=raw_rollback,
+            max_turns=max_turns,
+            verifier_specs=verifier_specs,
+            sandbox_config=SandboxConfig(workspace=workspace, workspace_read_only=(scope == "read_only")),
+        )
+        summary = _compact_mcp_run_summary(workspace, result)
+        return _text(summary, is_error=summary.get("status") != "completed")
+    except (ValueError, RunIdConflict, MissingModelApiKey, ModelProviderError, TimeoutError) as exc:
+        return _text({"status": "failed", "reason": type(exc).__name__, "detail": str(exc), "workspace": str(workspace)}, is_error=True)
 
 
 def _doctor() -> dict[str, Any]:
@@ -328,6 +579,19 @@ def generate_mcp_client_config(target: str = "claude", python_bin: str = "python
                     "cmd": python_bin,
                     "args": ["-m", "onecode.kernel.mcp_server"],
                     "type": "stdio",
+                }
+            }
+        }
+    if target_norm == "librechat":
+        return {
+            "mcpServers": {
+                "onecode": {
+                    "type": "stdio",
+                    "command": python_bin,
+                    "args": ["-m", "onecode.kernel.mcp_server"],
+                    "timeout": 300000,
+                    "startup": True,
+                    "chatMenu": True,
                 }
             }
         }
