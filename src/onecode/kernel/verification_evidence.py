@@ -192,8 +192,12 @@ def _environment(env: Mapping[str, str], source_hashes: Mapping[str, str]) -> di
             "configuration_hashes": config_hashes, "external_services": "unknown"}
 
 
+_NON_SECRET_ENV_VALUES = frozenset({"true", "false", "null", "none", "yes", "no", "off", "on"})
+
+
 def _redactor(env: Mapping[str, str], extra: Callable[[Any], Any] | None = None) -> Callable[[Any], Any]:
     secrets = tuple(sorted({value for key, value in env.items() if len(value) >= 4 and
+                            value.strip().lower() not in _NON_SECRET_ENV_VALUES and
                             any(word in key.upper() for word in ("KEY", "TOKEN", "PASSWORD", "SECRET", "CREDENTIAL", "AUTH"))},
                            key=len, reverse=True))
     def clean(value: Any) -> Any:

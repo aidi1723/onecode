@@ -69,11 +69,23 @@ def resolve_effective_model_config(
         model, canonical.get("ONECODE_MODEL"), stored_config.get("model"), None,
     )
     config = build_provider_config(selected_provider, selected_endpoint, selected_model)
-    environment_key = api_key_from_env(
-        dict(environment), provider_kind=config.provider_kind, endpoint=config.endpoint, model=config.model,
+    stored_api_key = stored_config.get("api_key")
+    stored_profile_active = (
+        provider_source == "stored"
+        and endpoint_source == "stored"
+        and model_source != "environment"
+        and isinstance(stored_api_key, str)
+        and bool(stored_api_key.strip())
+    )
+    environment_key = (
+        None
+        if stored_profile_active
+        else api_key_from_env(
+            dict(environment), provider_kind=config.provider_kind, endpoint=config.endpoint, model=config.model,
+        )
     )
     selected_key, api_key_source = _value_with_source(
-        api_key, environment_key, stored_config.get("api_key"), None,
+        api_key, environment_key, stored_api_key, None,
     )
     return EffectiveModelConfig(
         provider=selected_provider,

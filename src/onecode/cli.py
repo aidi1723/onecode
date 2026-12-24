@@ -334,14 +334,14 @@ def build_parser(*, include_experimental: bool = False, prog: str = "onecode") -
     run_model_parser.add_argument(
         "--agent-mode",
         choices=["classic", "terminal", "phased_terminal"],
-        default="terminal",
+        default=None,
         help="Agent execution mode: terminal (stateful agent loop), phased_terminal, or classic",
     )
     run_model_parser.add_argument("--phased", action="store_true", help="Enable two-phase terminal orchestration")
     run_model_parser.add_argument(
         "--execution-scope",
         choices=["read_only", "patch_guarded", "full_terminal"],
-        default="full_terminal",
+        default=None,
         help="Tool execution scope capability policy",
     )
     run_model_parser.add_argument(
@@ -759,7 +759,7 @@ def _halt_missing_sandbox_for_model(
         "evidence_mode": "wal",
         "sandbox_denied": True,
         "turns_completed": 0,
-        "agent_mode": getattr(args, "agent_mode", "terminal"),
+        "agent_mode": getattr(args, "agent_mode", None) or os.environ.get("ONECODE_AGENT_MODE") or "terminal",
         "resolved_model": effective_model.model,
         "model_usage": empty_model_usage(),
         "rule_schema": NEUTRAL_RULE_SCHEMA,
@@ -790,7 +790,8 @@ def dispatch_run_model_command(args: Any, parser: argparse.ArgumentParser) -> in
             input_cost_per_million=getattr(args, "input_cost_per_million", None),
             output_cost_per_million=getattr(args, "output_cost_per_million", None),
         )
-        effective_scope = str(os.environ.get("ONECODE_EXECUTION_SCOPE") or getattr(args, "execution_scope", "full_terminal")).strip().lower()
+        effective_agent_mode = str(getattr(args, "agent_mode", None) or os.environ.get("ONECODE_AGENT_MODE") or "terminal").strip().lower()
+        effective_scope = str(getattr(args, "execution_scope", None) or os.environ.get("ONECODE_EXECUTION_SCOPE") or "full_terminal").strip().lower()
         sandbox_config = SandboxConfig(
             workspace=Path(args.workspace),
             image=args.sandbox_image,
@@ -829,9 +830,9 @@ def dispatch_run_model_command(args: Any, parser: argparse.ArgumentParser) -> in
             max_repair_attempts=args.max_repair_attempts,
             execution_approval=(lambda step: True) if args.approve else None,
             sandbox_config=sandbox_config,
-            agent_mode=getattr(args, "agent_mode", "terminal"),
-            phased=getattr(args, "phased", False) or (getattr(args, "agent_mode", "") == "phased_terminal"),
-            execution_scope=getattr(args, "execution_scope", "full_terminal"),
+            agent_mode=effective_agent_mode,
+            phased=getattr(args, "phased", False) or (effective_agent_mode == "phased_terminal"),
+            execution_scope=effective_scope,
             rollback_on_failure=cli_rollback,
             max_turns=getattr(args, "max_turns", 15),
             verifier_specs=tuple(verifier_specs) if args.verifier else None,

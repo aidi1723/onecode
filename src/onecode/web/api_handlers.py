@@ -368,7 +368,7 @@ def _format_slash_status(workspace: Path, overrides: dict[str, Any] | None = Non
         f"- 工作区：`{status.get('workspace')}`",
         f"- Git 仓库：{'已初始化' if git_info.get('present') else '未初始化'} | Verifier 策略：{'已配置' if verifier_info.get('present') else '未配置'}",
         f"- 运行默认：`agent_mode={active_mode}` | `approval_mode={active_approval}` | `execution_scope={active_scope}` | `rollback_on_failure={active_rollback}` | `verifier={active_verifier}`",
-        f"- 模型配置：provider=`{model_info.get('provider')}` | model=`{model_info.get('model')}` | configured=`{model_info.get('configured')}`",
+        f"- 模型配置：provider=`{model_info.get('provider')}` | model=`{model_info.get('model')}` | configured=`{model_info.get('api_key_configured')}`",
     ]
     if active_overrides:
         lines.append(f"- 会话覆盖：`{json.dumps(active_overrides, ensure_ascii=False, sort_keys=True)}`")
@@ -1335,10 +1335,16 @@ def handle_chat_completion(
         failure_reason = _normalize_web_failure_reason(result)
         if failure_reason in failure_statuses:
             detail = result.get("payload")
-            extra = detail.get("detail") if isinstance(detail, dict) else None
+            extra = (
+                result.get("detail")
+                or (detail.get("detail") if isinstance(detail, dict) else None)
+                or result.get("error")
+            )
             message = "model planning failed before execution"
             if isinstance(extra, str) and extra.strip():
-                message = f"{message}: {extra.strip()[:300]}"
+                from onecode.kernel.execution_tools import redact_sensitive_text
+
+                message = f"{message}: {redact_sensitive_text(extra.strip())[:300]}"
             payload = error_payload(str(failure_reason), message)
             payload["onecode"] = {"mode": "model", "result": result}
             return payload, failure_statuses[failure_reason]

@@ -839,5 +839,83 @@ class TestWebApiHandlers(unittest.TestCase):
         self.assertTrue(decoded.startswith("event: terminal_step\ndata: "))
         self.assertNotIn('"spatial_vector"', decoded)
 
+    def test_slash_status_uses_api_key_configured_field(self):
+        from onecode.web.api_handlers import _format_slash_status
+
+        with tempfile.TemporaryDirectory() as tmp, patch(
+            "onecode.web.api.project_status_payload",
+            return_value={
+                "workspace": tmp,
+                "git": {"present": True},
+                "verifier_policy": {"present": False},
+                "effective_model_config": {
+                    "provider": "openai-compatible",
+                    "model": "demo-model",
+                    "api_key_configured": True,
+                },
+                "latest_run": None,
+            },
+        ):
+            rendered = _format_slash_status(Path(tmp))
+        self.assertIn("configured=`True`", rendered)
+        self.assertNotIn("configured=`None`", rendered)
+
+    def test_provider_error_surfaces_top_level_detail_redacted(self):
+        from onecode.web.api_handlers import handle_chat_completion
+
+        fake_secret = "sk" + "-" + "1234567890abcdef"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {
+                "ONECODE_HOME": str(Path(tmp) / ".home"),
+                "ONECODE_WORKSPACE_ROOT": tmp,
+                "ONECODE_ALLOWED_WORKSPACE_ROOTS": tmp,
+                "ONECODE_AGENT_MODE": "terminal",
+            },
+            clear=True,
+        ), patch(
+            "onecode.web.api.run_model_task",
+            return_value={
+                "status": "halted",
+                "reason": "provider_error",
+                "detail": f"HTTP 401 with api_key={fake_secret}",
+            },
+        ):
+            payload, code = handle_chat_completion(
+                {
+                    "messages": [{"role": "user", "content": "fix src/a.py"}],
+                    "metadata": {"onecode_mode": "change_task"},
+                }
+            )
+        self.assertEqual(code, 502)
+        self.assertIn("HTTP 401", payload["error"]["message"])
+        self.assertNotIn(fake_secret, payload["error"]["message"])
+        self.assertIn("[REDACTED]", payload["error"]["message"])
+
+    def test_model_loop_respects_explicit_read_only_over_env_scope(self):
+        from onecode.kernel.model_loop import run_model_task
+
+        class _NoopProvider:
+            pass
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            "os.environ",
+            {"ONECODE_AGENT_MODE": "terminal", "ONECODE_EXECUTION_SCOPE": "patch_guarded"},
+            clear=False,
+        ), patch(
+            "onecode.kernel.model_loop._run_terminal_model_task",
+            return_value={"status": "completed", "reason": "agent_finished"},
+        ) as run_terminal:
+            run_model_task(
+                "explain src/calc.py",
+                workspace=Path(tmp),
+                provider=_NoopProvider(),
+                agent_mode="phased_terminal",
+                execution_scope="read_only",
+            )
+        ctx = run_terminal.call_args.args[0]
+        self.assertEqual(ctx.execution_scope, "read_only")
+        self.assertTrue(ctx.phased)
+
 if __name__ == '__main__':
     unittest.main()

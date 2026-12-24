@@ -89,6 +89,22 @@ class EffectiveModelConfigTests(unittest.TestCase):
         self.assertEqual(result.endpoint, "https://legacy.invalid/v1/chat/completions")
         self.assertEqual(result.model, "legacy-model")
 
+    def test_stored_profile_not_hijacked_by_ambient_openai_api_key(self):
+        from onecode.kernel.effective_model_config import resolve_effective_model_config
+
+        result = resolve_effective_model_config(
+            {"OPENAI_API_KEY": "ambient-other-provider-key"},
+            {
+                "provider": "openai-compatible",
+                "endpoint": "https://custom.example/v1",
+                "model": "custom-model",
+                "api_key": "stored-profile-key",
+            },
+        )
+        self.assertEqual(result.endpoint, "https://custom.example/v1/chat/completions")
+        self.assertEqual(result.api_key, "stored-profile-key")
+        self.assertEqual(result.public["api_key_source"], "stored")
+
 
 if __name__ == "__main__":
     unittest.main()

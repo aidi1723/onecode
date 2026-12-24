@@ -201,8 +201,8 @@ def _execute_model_task(
     if route is not None and route.status == "invalid":
         return invalid_safe_agent_result(model_context, trace_path, route)
 
-    effective_agent_mode = (os.environ.get("ONECODE_AGENT_MODE") or req.agent_mode).strip().lower()
-    effective_scope = (os.environ.get("ONECODE_EXECUTION_SCOPE") or req.execution_scope).strip().lower()
+    effective_agent_mode = (req.agent_mode or os.environ.get("ONECODE_AGENT_MODE") or "classic").strip().lower()
+    effective_scope = (req.execution_scope or os.environ.get("ONECODE_EXECUTION_SCOPE") or "full_terminal").strip().lower()
     is_phased = req.phased or (effective_agent_mode in {"phased", "phased_terminal"}) or (os.environ.get("ONECODE_PHASED_SESSION", "").lower() in {"1", "true", "yes"})
     runtime_ctx = ModelTaskRuntimeContext(
         task=task,

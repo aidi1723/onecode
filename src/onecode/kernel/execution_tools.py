@@ -1017,11 +1017,17 @@ def _command_environment(workspace: Path) -> dict[str, str]:
     return environment
 
 
+_NON_SECRET_ENV_VALUES = frozenset({"true", "false", "null", "none", "yes", "no", "off", "on"})
+
+
 def _sensitive_environment_values() -> tuple[str, ...]:
     values = {
         value
         for key, value in os.environ.items()
-        if value and len(value) >= 4 and any(marker in key.upper() for marker in SENSITIVE_ENV_MARKERS)
+        if value
+        and len(value) >= 4
+        and value.strip().lower() not in _NON_SECRET_ENV_VALUES
+        and any(marker in key.upper() for marker in SENSITIVE_ENV_MARKERS)
     }
     try:
         from onecode.kernel.model_config import read_model_config

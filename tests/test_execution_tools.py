@@ -525,6 +525,20 @@ class ExecutionToolsTests(unittest.TestCase):
         self.assertEqual(json.loads(preserved)["max_tokens"], 2048)
         self.assertEqual(json.loads(preserved)["env_key"], "DEEPSEEK_API_KEY")
 
+    def test_redact_sensitive_text_ignores_boolean_auth_env_flags(self):
+        from onecode.kernel.execution_tools import redact_sensitive_text
+
+        receipt = (
+            'ONECODE_UNITTEST_COMPLETE={"bad":0,"collected":1,"completed":true,'
+            '"integrity":true,"nonpass":0,"ran":1,"started":1,"stopped":1,"succeeded":1,"version":1}'
+        )
+        with patch.dict(
+            "os.environ",
+            {"ONECODE_ALLOW_UNAUTHENTICATED": "true", "ONECODE_AUTH_DISABLED": "false", "DUMMY_TOKEN": "none"},
+            clear=False,
+        ):
+            self.assertEqual(redact_sensitive_text(receipt), receipt)
+
 
 if __name__ == "__main__":
     unittest.main()

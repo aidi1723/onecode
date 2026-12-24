@@ -1229,7 +1229,6 @@ class TestTerminalModelLoopIntegration(unittest.TestCase):
                 workspace=self.workspace,
                 run_id="test-term-env",
                 api_key="mock-key",
-                agent_mode="classic",
                 approval_mode="scoped_auto",
                 provider=SequenceProvider(responses),
             )

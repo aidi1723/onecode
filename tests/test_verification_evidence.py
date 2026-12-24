@@ -241,6 +241,15 @@ class TestApp(unittest.TestCase):
         ledger.record(replace(run, stdout="specific-marker"))
         self.assertNotIn("specific-marker", ledger_path.read_text())
 
+    def test_env_redactor_ignores_boolean_auth_env_flags(self):
+        from onecode.kernel.verification_evidence import _redactor
+
+        clean = _redactor({"ONECODE_ALLOW_UNAUTHENTICATED": "true", "REAL_API_KEY": "super-secret-value"})
+        self.assertEqual(
+            clean('{"completed":true,"integrity":true,"token":"super-secret-value"}'),
+            '{"completed":true,"integrity":true,"token":"[REDACTED]"}',
+        )
+
     def test_environment_changes_are_hashed_without_exposing_secrets(self):
         code = "import unittest\nclass TestApp(unittest.TestCase):\n    def test_ok(self): pass\n"
         first = self.run_suite(code, env={**os.environ, "PRIVATE_TOKEN": "alpha-sensitive"})

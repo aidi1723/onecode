@@ -104,11 +104,11 @@ class ModelTaskRequest:
     sandbox_config: Any | None = None
     preface: str | None = None
     approval_mode: str = "strict"
-    agent_mode: str = "classic"
+    agent_mode: str | None = None
     host_verifier_path: str | None = None
     max_turns: int | None = None
     phased: bool = False
-    execution_scope: str = "full_terminal"
+    execution_scope: str | None = None
     rollback_on_failure: bool = False
     verifier_specs: tuple[VerifierSpec, ...] | None = None
     require_modification: bool | None = None
