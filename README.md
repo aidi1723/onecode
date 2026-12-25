@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.9.1`）
+### 自托管受控自主编码智能体内核（`v1.9.2`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.9.1)                                      |
+|                                        OneCode Kernel (v1.9.2)                                      |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|

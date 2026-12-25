@@ -284,6 +284,32 @@ class V191MultiLangVerifierTests(unittest.TestCase):
                 finish_obs = session.execute_action(TerminalAction("finish", explanation="Fixed and verified"))
                 self.assertEqual(finish_obs.status, "ok")
 
+    def test_cargo_cache_dir_excluded_from_observations_and_snapshots(self) -> None:
+        from onecode.kernel.source_observation import snapshot_source_observations
+        from onecode.kernel.terminal_tamper_guard import _snapshot_non_test_hashes
+        from onecode.kernel.workspace_snapshot import WorkspaceSnapshot
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            (ws / "src").mkdir()
+            (ws / "src" / "lib.rs").write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
+            (ws / ".cargo").mkdir()
+            (ws / ".cargo" / ".global-cache").write_bytes(b"cache-a")
+            (ws / ".cargo" / ".package-cache").write_bytes(b"cache-b")
+
+            obs_hashes, _ = snapshot_source_observations(ws)
+            guard_hashes = _snapshot_non_test_hashes(ws)
+            snap_hashes, _, _ = WorkspaceSnapshot(ws).capture_workspace_baseline(capture_bytes=False)
+
+            for label, mapping in (
+                ("snapshot_source_observations", obs_hashes),
+                ("_snapshot_non_test_hashes", guard_hashes),
+                ("WorkspaceSnapshot.capture_workspace_baseline", snap_hashes),
+            ):
+                self.assertIn("src/lib.rs", mapping, label)
+                cargo_keys = [k for k in mapping if k == ".cargo" or k.startswith(".cargo/")]
+                self.assertEqual(cargo_keys, [], f"{label} leaked cargo cache paths: {cargo_keys}")
+
 
 if __name__ == "__main__":
     unittest.main()

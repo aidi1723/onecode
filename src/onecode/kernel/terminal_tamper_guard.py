@@ -1460,6 +1460,7 @@ _IGNORED_SNAPSHOT_DIRS = frozenset({
     ".mypy_cache",
     ".ruff_cache",
     ".worktrees", "venv", "env", "build", "dist", "target", ".tox", ".nox",
+    ".cargo",
 })
 
 

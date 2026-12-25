@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.9.2] - 2026-12-25
+
+### Fixed
+- **Ignore `.cargo` cache directory in source & snapshot observations (`workspace_observation.py`, `terminal_tamper_guard.py`)**:
+  - Added `.cargo` to `IGNORED_OBSERVATION_DIRS` and `_IGNORED_SNAPSHOT_DIRS` so Cargo's runtime cache files (`.cargo/.global-cache`, `.cargo/.package-cache`, `.cargo/.package-cache-mutate`) are no longer reported as spurious workspace mutations or trigger redundant `target_verification_required` re-runs after `cargo test`.
+- **Tests**: Added `test_cargo_cache_dir_excluded_from_observations_and_snapshots` in `tests/test_v191_multilang_verifiers.py`.
+
 ## [1.9.1] - 2026-12-25
 
 ### Added & Fixed

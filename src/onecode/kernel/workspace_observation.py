@@ -14,7 +14,7 @@ IGNORED_OBSERVATION_DIRS = frozenset({
     '.git', '.onecode', '__pycache__', '.venv', 'venv', 'env',
     '.pylibs', '.deps', 'site-packages', 'dist-packages',
     'node_modules', '.tox', '.nox', 'build', 'dist', 'target',
-    '.pytest_cache', '.mypy_cache', '.ruff_cache',
+    '.pytest_cache', '.mypy_cache', '.ruff_cache', '.cargo',
 })
 _SOURCE_EXTENSIONS = ('.py', '.go', '.rs', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.c', '.cpp', '.h', '.sql', '.sh')
 
