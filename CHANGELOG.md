@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.7.3] - 2026-12-25
+
+### Fixed & Aligned
+- **Default Agent Workspace Sync (`src/onecode/shell_launcher.py`)**: Extracted `_default_agent_payload()` and updated `ensure_default_agent()` to issue `PATCH /api/agents/{id}` when an existing `OneCode 内核助手` agent has stale `instructions` (e.g., after switching `--workspace` with the same `--state-dir`).
+- **Stored Model Profile Key Precedence (`src/onecode/kernel/effective_model_config.py`)**: Removed `model_source != "environment"` from `stored_profile_active` so overriding only `ONECODE_MODEL` keeps using the stored profile's `api_key` instead of letting an ambient `OPENAI_API_KEY` hijack the stored endpoint.
+- **Documentation & Changelog Alignment**: Updated `README.md`, `DESIGN.md`, `docs/CLI_REFERENCE.md`, and `CHANGELOG.md` to `v1.7.3` (`titleConvo: true` Chinese auto-title, `SCHEDULES_SINGLE_PROCESS=true`, pre-seeded `OneCode 内核助手`, MCP `notifications/progress`, and `scripts/apply_librechat_zh_hans.py`), and removed a duplicate bullet in `[1.5.1]`.
+
+## [1.7.2] - 2026-12-24
+
+### Added & Fixed
+- **Pre-Seeded Chinese Default Agent (`src/onecode/shell_launcher.py`)**: Idempotently creates `OneCode 内核助手` on launch bound to all 10 OneCode MCP tools with Simplified Chinese instructions and `toolApproval` prompt (`执行 OneCode 内核工具 {tool} 前请先审批确认。`).
+- **Chinese Auto-Title & Single-Process Schedules (`src/onecode/shell_launcher.py`)**: Enabled `titleConvo: true`, `titleMethod: 'completion'`, `titleModel: 'onecode-agent'`, Simplified Chinese `titlePrompt` (including `{convo}`), and `SCHEDULES_SINGLE_PROCESS=true`.
+- **Chinese MCP Tool Descriptions & Progress Notifications (`src/onecode/kernel/mcp_server.py`)**: Localized all 10 MCP tool descriptions to Simplified Chinese and added `notifications/progress` streaming for `onecode_run_task` / `onecode_resume` when `_meta.progressToken` is supplied. Clarified entry-point differences in `/help` (`src/onecode/web/chat_controls.py`).
+- **Reproducible LibreChat `v0.8.9` `zh-Hans` Overlay**: Added `scripts/librechat_zh_hans_overlay.json` (2,685 missing keys) and idempotent `scripts/apply_librechat_zh_hans.py` (`missing_after=0`).
+- **CI Stabilization (`tests/test_action_timeout.py`)**: Increased follow-up write timeout headroom to `1.0s` after executor reset to eliminate the Python `3.13` runner flake while preserving the atomic-commit timeout assertion.
+
+## [1.7.1] - 2026-12-24
+
+### Fixed
+- **Live `LibreChat v0.8.9` E2E Integration Fixes**:
+  - Excluded boolean/null sentinel env values (e.g., `ONECODE_ALLOW_UNAUTHENTICATED=true`) from secret redactors in `src/onecode/kernel/execution_tools.py` and `src/onecode/kernel/verification_evidence.py` so guarded `ONECODE_UNITTEST_COMPLETE` receipts are never corrupted into `verifier_empty_or_aborted`.
+  - Switched `model_runtime_context.py`, `model_loop.py`, and `cli.py` so explicit `execution_scope` / `agent_mode` arguments take precedence over ambient env defaults (`/readonly` and `/phased` stay locked).
+  - Prevented ambient `OPENAI_API_KEY` from hijacking a complete stored model profile (`provider`/`endpoint`/`api_key`) in `src/onecode/kernel/effective_model_config.py`.
+  - Fixed `/status` in `src/onecode/web/api_handlers.py` to read `api_key_configured` instead of `configured` (`None`).
+  - Surfaced redacted top-level `detail` on terminal `provider_error` HTTP `502` responses.
+
 ## [1.7.0] - 2026-12-24
 
 ### Added
@@ -34,7 +60,6 @@
 ### Fixed
 - **SWE-bench Harness Fail-Closed Checkout (`f9ab52e`)**: `scripts/swebench_adapter.py` now checks `git clone`, `git fetch`, and `git checkout --force` exit codes and verifies `git rev-parse HEAD == base_commit` instead of silently continuing on partial checkouts (`tests/test_swebench_adapter.py`).
 - **External Unseen Acceptance & Closeout Docs**: Recorded the mechanically selected 12-task unseen Docker SWE-bench Lite acceptance report (`8/12` overall `resolved`, `7/7` uninterrupted `resolved`) in `docs/BENCHMARKS.md` (§10) and aligned phase closeout documentation in `docs/RELEASE_CLOSEOUT_v1.5.0.md`.
-- **Deterministic CI Test Stabilization**: Replaced tight wall-clock sleep/duration assertions in `tests/test_execution_engine.py` with a deterministic `threading.Barrier` parallel-step proof, and widened `20ms` budget margins to `80ms` (with `0.15s` sleeps) in `tests/test_execution_closure_engine.py` to prevent coverage-induced CI races.
 - **Deterministic CI Test Stabilization**: Replaced tight wall-clock sleep/duration assertions in `tests/test_execution_engine.py` with a deterministic `threading.Barrier` parallel-step proof, and widened `20ms` budget margins to `80ms` (with `0.15s` sleeps) in `tests/test_execution_closure_engine.py` to prevent coverage-induced CI races.
 
 ## [1.5.0] - 2026-12-23

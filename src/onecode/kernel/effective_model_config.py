@@ -73,7 +73,6 @@ def resolve_effective_model_config(
     stored_profile_active = (
         provider_source == "stored"
         and endpoint_source == "stored"
-        and model_source != "environment"
         and isinstance(stored_api_key, str)
         and bool(stored_api_key.strip())
     )

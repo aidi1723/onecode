@@ -105,6 +105,23 @@ class EffectiveModelConfigTests(unittest.TestCase):
         self.assertEqual(result.api_key, "stored-profile-key")
         self.assertEqual(result.public["api_key_source"], "stored")
 
+    def test_stored_profile_keeps_stored_key_when_only_model_overridden_by_env(self):
+        from onecode.kernel.effective_model_config import resolve_effective_model_config
+
+        result = resolve_effective_model_config(
+            {"ONECODE_MODEL": "alt-model", "OPENAI_API_KEY": "ambient-other-provider-key"},
+            {
+                "provider": "openai-compatible",
+                "endpoint": "https://custom.example/v1",
+                "model": "custom-model",
+                "api_key": "stored-profile-key",
+            },
+        )
+        self.assertEqual(result.model, "alt-model")
+        self.assertEqual(result.api_key, "stored-profile-key")
+        self.assertEqual(result.public["model_source"], "environment")
+        self.assertEqual(result.public["api_key_source"], "stored")
+
 
 if __name__ == "__main__":
     unittest.main()

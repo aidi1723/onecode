@@ -649,6 +649,23 @@ def _http_json(
     return parsed if isinstance(parsed, dict) else {}
 
 
+def _default_agent_payload(workspace: Path) -> dict[str, Any]:
+    return {
+        "name": DEFAULT_ONECODE_AGENT_NAME,
+        "description": "绑定 OneCode 全部 10 个内核 MCP 工具：只读工具自动放行，执行/验证/续跑/沙箱工具弹出中文审批框。",
+        "provider": "OneCode",
+        "model": "onecode-agent",
+        "tools": list(DEFAULT_ONECODE_AGENT_TOOLS),
+        "instructions": (
+            f"你是「{DEFAULT_ONECODE_AGENT_NAME}」，默认工作区为 `{workspace}`。"
+            "只读诊断、账本、符号定位、审计、运行检查与校验器预设工具可直接调用；"
+            "需要修改代码、执行验证、断点续跑或沙箱冒烟检查时，请调用对应的 "
+            "`run_task_mcp_onecode` / `verify_mcp_onecode` / `resume_mcp_onecode` / `sandbox_mcp_onecode` "
+            "工具，由界面弹出中文审批框经用户确认后执行。回答请使用简洁的简体中文。"
+        ),
+    }
+
+
 def ensure_default_agent(config: ShellLaunchConfig, base_url: str | None = None) -> str | None:
     """Idempotently ensure the pre-wired Chinese OneCode Agent exists in LibreChat."""
     url = (base_url or f"http://{config.librechat_host}:{config.librechat_port}").rstrip("/")
@@ -661,32 +678,30 @@ def ensure_default_agent(config: ShellLaunchConfig, base_url: str | None = None)
         token = login.get("token")
         if not isinstance(token, str) or not token:
             return None
+        payload = _default_agent_payload(config.workspace_root)
         existing = _http_json(f"{url}/api/agents", token=token)
         raw_items = existing.get("data")
         items: list[Any] = raw_items if isinstance(raw_items, list) else []
         for item in items:
             if isinstance(item, dict) and item.get("name") == DEFAULT_ONECODE_AGENT_NAME:
                 agent_id = item.get("id")
+                if agent_id and item.get("instructions") != payload["instructions"]:
+                    _http_json(
+                        f"{url}/api/agents/{agent_id}",
+                        method="PATCH",
+                        token=token,
+                        body={
+                            "description": payload["description"],
+                            "tools": payload["tools"],
+                            "instructions": payload["instructions"],
+                        },
+                    )
                 return str(agent_id) if agent_id else None
-        workspace = str(config.workspace_root)
         created = _http_json(
             f"{url}/api/agents",
             method="POST",
             token=token,
-            body={
-                "name": DEFAULT_ONECODE_AGENT_NAME,
-                "description": "绑定 OneCode 全部 10 个内核 MCP 工具：只读工具自动放行，执行/验证/续跑/沙箱工具弹出中文审批框。",
-                "provider": "OneCode",
-                "model": "onecode-agent",
-                "tools": list(DEFAULT_ONECODE_AGENT_TOOLS),
-                "instructions": (
-                    f"你是「{DEFAULT_ONECODE_AGENT_NAME}」，默认工作区为 `{workspace}`。"
-                    "只读诊断、账本、符号定位、审计、运行检查与校验器预设工具可直接调用；"
-                    "需要修改代码、执行验证、断点续跑或沙箱冒烟检查时，请调用对应的 "
-                    "`run_task_mcp_onecode` / `verify_mcp_onecode` / `resume_mcp_onecode` / `sandbox_mcp_onecode` "
-                    "工具，由界面弹出中文审批框经用户确认后执行。回答请使用简洁的简体中文。"
-                ),
-            },
+            body=payload,
         )
         agent_id = created.get("id")
         return str(agent_id) if agent_id else None

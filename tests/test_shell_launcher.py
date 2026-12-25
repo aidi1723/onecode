@@ -744,7 +744,7 @@ class ShellLauncherCliTests(unittest.TestCase):
         self.assertEqual(env["SCHEDULES_SINGLE_PROCESS"], "true")
 
     def test_ensure_default_agent_is_idempotent(self):
-        from onecode.shell_launcher import DEFAULT_ONECODE_AGENT_NAME, ensure_default_agent
+        from onecode.shell_launcher import DEFAULT_ONECODE_AGENT_NAME, _default_agent_payload, ensure_default_agent
 
         calls: list[tuple[str, str]] = []
 
@@ -766,16 +766,56 @@ class ShellLauncherCliTests(unittest.TestCase):
         self.assertEqual([m for m, _ in calls], ["POST", "GET", "POST"])
 
         calls.clear()
+        current_payload = _default_agent_payload(shell_config().workspace_root)
 
         def fake_http_exists(url, *, method="GET", body=None, token=None, timeout_seconds=10):
             calls.append((method, url))
             if url.endswith("/api/auth/login"):
                 return {"token": "jwt-token"}
-            return {"data": [{"id": "agent_existing", "name": DEFAULT_ONECODE_AGENT_NAME}]}
+            return {
+                "data": [
+                    {
+                        "id": "agent_existing",
+                        "name": DEFAULT_ONECODE_AGENT_NAME,
+                        "instructions": current_payload["instructions"],
+                    }
+                ]
+            }
 
         with patch("onecode.shell_launcher._http_json", side_effect=fake_http_exists):
             self.assertEqual(ensure_default_agent(shell_config(), "http://127.0.0.1:14080"), "agent_existing")
         self.assertEqual([m for m, _ in calls], ["POST", "GET"])
+
+        calls.clear()
+        patched_bodies: list[dict[str, object]] = []
+        new_config = shell_config(workspace_root=Path("/tmp/new-onecode-ws"))
+
+        def fake_http_stale(url, *, method="GET", body=None, token=None, timeout_seconds=10):
+            calls.append((method, url))
+            if url.endswith("/api/auth/login"):
+                return {"token": "jwt-token"}
+            if method == "GET" and url.endswith("/api/agents"):
+                return {
+                    "data": [
+                        {
+                            "id": "agent_existing",
+                            "name": DEFAULT_ONECODE_AGENT_NAME,
+                            "instructions": "old workspace /tmp/old-onecode-ws",
+                        }
+                    ]
+                }
+            if method == "PATCH" and url.endswith("/api/agents/agent_existing"):
+                assert body is not None
+                patched_bodies.append(body)
+                return {"id": "agent_existing"}
+            raise AssertionError((method, url))
+
+        with patch("onecode.shell_launcher._http_json", side_effect=fake_http_stale):
+            self.assertEqual(ensure_default_agent(new_config, "http://127.0.0.1:14080"), "agent_existing")
+        self.assertEqual([m for m, _ in calls], ["POST", "GET", "PATCH"])
+        self.assertEqual(len(patched_bodies), 1)
+        self.assertIn(str(new_config.workspace_root), str(patched_bodies[0]["instructions"]))
+        self.assertEqual(len(patched_bodies[0]["tools"]), 10)  # type: ignore[arg-type]
 
     def test_apply_librechat_zh_hans_overlay_script(self):
         import json

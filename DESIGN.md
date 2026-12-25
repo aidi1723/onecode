@@ -6,7 +6,7 @@ Status: Approved visual direction
 
 > **History / 历史说明**：This file previously carried the working title
 > "OneWord v0.1.0-alpha" and later covered the removed Textual TUI. The product
-> name is **OneCode**, the shipped version is `1.7.0`, and interactive web chat
+> name is **OneCode**, the shipped version is `1.7.3`, and interactive web chat
 > is provided externally through **LibreChat v0.8.9** over `onecode serve`.
 
 ## Source
@@ -27,7 +27,7 @@ OneCode interface.
 
 ## Shell Bridge (`LibreChat v0.8.9`)
 
-- `onecode shell` targets upstream `LibreChat v0.8.9` (`librechat.onecode.yaml` `version: 1.3.19`, `titleConvo: false`, `ENDPOINTS=custom,agents`) as a separate checkout (`ONECODE_LIBRECHAT_DIR`) and enables `projects`, `toolCallPreviews`, `mcpServers.onecode` (10-tool stdio MCP server), and locked-down `endpoints.agents` (`capabilities: ['tools', 'ask_user_question', 'tool_intents']`, NO `execute_code`/`web_search`/`file_search`).
+- `onecode shell` targets upstream `LibreChat v0.8.9` (`librechat.onecode.yaml` `version: 1.3.19`, `titleConvo: true` with Simplified Chinese `titlePrompt` including `{convo}`, `SCHEDULES_SINGLE_PROCESS=true`, `ENDPOINTS=custom,agents`) as a separate checkout (`ONECODE_LIBRECHAT_DIR`) and enables `projects`, `toolCallPreviews`, `mcpServers.onecode` (10-tool stdio MCP server with Chinese descriptions and `notifications/progress` streaming via `_meta.progressToken`), idempotent pre-seeded default Chinese agent `OneCode 内核助手` (synced on workspace change via `PATCH /api/agents/{id}`), and locked-down `endpoints.agents` (`capabilities: ['tools', 'ask_user_question', 'tool_intents']`, NO `execute_code`/`web_search`/`file_search`). Full Simplified Chinese UI localization is reproducibly applied via `scripts/apply_librechat_zh_hans.py` and `scripts/librechat_zh_hans_overlay.json`.
 - `endpoints.agents.toolApproval` enables native approval popups (`enabled: true`, `mode: default`, `allowAlways: false`, `checkpointer: mongo`) auto-allowing read-only inspection tools and asking confirmation before `onecode_run_task`, `onecode_resume`, `onecode_verify`, and `onecode_sandbox`.
 - `onecode shell` configures `ONECODE_AGENT_MODE=terminal`, `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, `ONECODE_ROLLBACK_ON_FAILURE=1`, and `ONECODE_STREAM_CHAT=1` by default (standalone `onecode serve` stays fail-closed at `approval_mode="strict"`).
 - `/v1/chat/completions` forwards OpenAI `tools`/`tool_calls` (streaming & non-streaming) for LibreChat Agents without exposing upstream API keys, defaults coding chats to `agent_mode="terminal"` (honoring explicit overrides), tightens `read_task` to `read_only`, guards title-generation prompts, carries prior turns, emits standard unnamed OpenAI SSE `data:` chunks, and handles stateless `/help`, `/status`, `/runs`, `/inspect`, `/doctor`, `/verifiers`, `/verify`, `/use`, `/phased`, `/readonly`, `/run`, and `/resume` controls.
