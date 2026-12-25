@@ -224,15 +224,19 @@ def _with_sandbox_tests(
     if sandbox_config is None:
         return result
 
-    if not (workspace / "tests").is_dir():
-        return result
+    from onecode.kernel.native_verifiers import detect_default_workspace_verifier
 
-    spec = VerifierSpec(
-        id="python-unittest",
-        command=["python3", "-m", "unittest", "discover", "-s", "tests"],
-        cwd=".",
-        timeout_ms=max(1000, int(sandbox_config.timeout_seconds * 1000)),
-    )
+    timeout_ms = max(1000, int(sandbox_config.timeout_seconds * 1000))
+    spec = detect_default_workspace_verifier(workspace, timeout_ms=timeout_ms)
+    if spec is None:
+        if not (workspace / "tests").is_dir():
+            return result
+        spec = VerifierSpec(
+            id="python-unittest",
+            command=["python3", "-m", "unittest", "discover", "-s", "tests"],
+            cwd=".",
+            timeout_ms=timeout_ms,
+        )
 
     verdict = run_verifier(workspace, spec, sandbox_config=sandbox_config)
     verified = {**result, "preset_test_hashes": preset_test_hashes(workspace)} if verdict.status == "passed" else result

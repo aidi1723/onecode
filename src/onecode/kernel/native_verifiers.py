@@ -1,7 +1,14 @@
 """Shell-free explicit native test selections; counts remain observed evidence."""
-from pathlib import PurePosixPath
+from __future__ import annotations
+
+import json
+from pathlib import Path, PurePosixPath
 import re
-from typing import Sequence
+import sys
+from typing import TYPE_CHECKING, Sequence
+
+if TYPE_CHECKING:
+    from onecode.kernel.verifier import VerifierSpec
 
 
 def native_test_runner(command: Sequence[str]) -> tuple[str, list[str]] | None:
@@ -14,6 +21,8 @@ def native_test_runner(command: Sequence[str]) -> tuple[str, list[str]] | None:
             return 'pytest', list(command[3:])
     if command[0] in {'cargo', 'go', 'npm'} and list(command[1:2]) == ['test']:
         return command[0], list(command[2:])
+    if command[0] == 'node' and list(command[1:2]) == ['--test']:
+        return 'node', list(command[2:])
     return None
 
 
@@ -47,6 +56,8 @@ def native_verifier_allowed(command: Sequence[str]) -> bool:
                 return False
             index += 1
         return True
+    if runner == 'node':
+        return all(value in {'--test-only', '--test-force-exit'} or _local_target(value) for value in args)
     if runner == 'cargo':
         return all(value in {'--offline', '--locked', '--lib', '--bins', '--tests', '--all-targets', '--workspace', '-q', '-v'}
                    or (not value.startswith('-') and bool(re.fullmatch(r'[\w:.-]+', value))) for value in args)
@@ -68,6 +79,85 @@ def native_verifier_allowed(command: Sequence[str]) -> bool:
                                              or _local_target(value) for value in args[1:])
 
 
+def _bounded_read_text(workspace: Path, rel_path: str, *, limit: int = 65536) -> str:
+    from onecode.kernel.path_guard import PathGuard, PathGuardError
+
+    try:
+        with PathGuard.open_read_target(workspace, rel_path) as handle:
+            raw = handle.read(limit + 1)
+    except (OSError, ValueError, PathGuardError):
+        return ''
+    if len(raw) > limit:
+        return ''
+    try:
+        return raw.decode('utf-8')
+    except UnicodeDecodeError:
+        return ''
+
+
+def _package_json_test_script(workspace: Path) -> str:
+    if not (workspace / 'package.json').is_file():
+        return ''
+    raw = _bounded_read_text(workspace, 'package.json')
+    if not raw:
+        return ''
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return ''
+    if not isinstance(data, dict):
+        return ''
+    scripts = data.get('scripts')
+    if not isinstance(scripts, dict):
+        return ''
+    test_script = scripts.get('test')
+    return test_script.strip() if isinstance(test_script, str) else ''
+
+
+def detect_default_workspace_verifier(workspace: Path, *, timeout_ms: int = 60000) -> VerifierSpec | None:
+    """Detect the narrowest default native verifier for a workspace without shell execution."""
+    from onecode.kernel.terminal_prompt_projection import _detect_workspace_unittest_hint
+    from onecode.kernel.verifier import VerifierSpec
+    from onecode.kernel.workspace_observation import bounded_workspace_manifest
+
+    if (workspace / 'tests').is_dir() and _detect_workspace_unittest_hint(workspace):
+        return VerifierSpec(
+            'python-unittest',
+            [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'],
+            '.',
+            timeout_ms,
+        )
+
+    manifest = bounded_workspace_manifest(workspace, impl_limit=400, test_limit=16)
+    tests = list(manifest.get('tests') or [])
+    impls = list(manifest.get('implementation') or [])
+    test_script = _package_json_test_script(workspace)
+
+    if test_script.startswith('node --test') or any(
+        rel.endswith(('.mjs', '.cjs', '.js')) and 'node:test' in _bounded_read_text(workspace, rel)
+        for rel in tests
+    ):
+        return VerifierSpec('node-test', ['node', '--test'], '.', timeout_ms)
+
+    if (workspace / 'Cargo.toml').is_file():
+        has_rs_tests = any(rel.endswith('.rs') for rel in tests)
+        has_inline_rs_tests = any(
+            rel.startswith('src/') and rel.endswith('.rs')
+            and any(marker in _bounded_read_text(workspace, rel) for marker in ('#[test]', '#[cfg(test)]'))
+            for rel in impls
+        )
+        if has_rs_tests or has_inline_rs_tests:
+            return VerifierSpec('cargo-test', ['cargo', 'test'], '.', timeout_ms)
+
+    if (workspace / 'go.mod').is_file() and any(rel.endswith('_test.go') for rel in tests):
+        return VerifierSpec('go-test', ['go', 'test', './...'], '.', timeout_ms)
+
+    if test_script and 'no test specified' not in test_script.lower() and tests:
+        return VerifierSpec('npm-test', ['npm', 'test'], '.', timeout_ms)
+
+    return None
+
+
 def native_completed_verdict(command: Sequence[str], code: int, stdout: str, stderr: str,
                              *, completion_token: str | None = None) -> tuple[str, str | None, str | None] | None:
     parsed = native_test_runner(command)
@@ -76,7 +166,9 @@ def native_completed_verdict(command: Sequence[str], code: int, stdout: str, std
     if code != 0:
         return 'failed', 'verifier_failed', 'command_failed'
     text = stdout + '\n' + stderr
-    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|(?:^|\s)(?:FAIL|FAILED|ERROR)(?:\s|:|$)|aborted|interrupted)', text):
+    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|aborted|interrupted)', text):
+        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+    if re.search(r'(?m)(?:^|\s)(?:FAIL|FAILED|ERROR)(?:\s|:|$)', text):
         return 'failed', 'verifier_empty_or_aborted', 'command_failed'
     from onecode.kernel.terminal_prompt_projection import _parse_test_assertion_counts
 

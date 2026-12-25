@@ -10,8 +10,8 @@ class VersionTests(unittest.TestCase):
 
         project = tomllib.loads(Path("pyproject.toml").read_text(encoding="utf-8"))
 
-        self.assertEqual(project["project"]["version"], "1.9.0")
-        self.assertEqual(__version__, "1.9.0")
+        self.assertEqual(project["project"]["version"], "1.9.1")
+        self.assertEqual(__version__, "1.9.1")
         self.assertEqual(OneCodeRequestHandler.server_version, "OneCodeHTTP/1.0")
 
 

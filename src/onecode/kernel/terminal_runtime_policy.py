@@ -168,7 +168,7 @@ def workspace_budget_coordinates(workspace: Path, tier: int) -> tuple[int, int, 
 def command_intent(command: str) -> str:
     text = command.lower().strip()
     test_markers = ("pytest", "py.test", "unittest", "tox", "nox", "jest", "vitest", "rspec", "phpunit",
-                    "go test", "cargo test", "npm test", "yarn test")
+                    "go test", "cargo test", "npm test", "yarn test", "node --test")
     review_markers = ("git diff", "git status", "git log", "git show", "git blame", "git stash list", "diff ", "delta ")
     if any(marker in text for marker in test_markers):
         return "verification"

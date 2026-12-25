@@ -1080,6 +1080,8 @@ def _test_command_runner(command: tuple[str, ...]) -> str | None:
         return head
     if head in {"go", "cargo", "npm"} and command[1:2] == ("test",):
         return head
+    if head == "node" and command[1:2] == ("--test",):
+        return "node"
     if not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?", head):
         return None
     args = list(command[1:])
@@ -1212,7 +1214,7 @@ def _parse_test_assertion_counts(
         from onecode.kernel.verifier import parse_unittest_assertion_counts
 
         return parse_unittest_assertion_counts(stdout, stderr, exit_code)
-    if runner in {"cargo", "go", "npm"}:
+    if runner in {"cargo", "go", "npm", "node"}:
         from onecode.kernel.runner_counts import parse_native_test_counts
 
         return parse_native_test_counts(runner, stdout, stderr, exit_code)

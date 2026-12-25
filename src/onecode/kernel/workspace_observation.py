@@ -16,7 +16,7 @@ IGNORED_OBSERVATION_DIRS = frozenset({
     'node_modules', '.tox', '.nox', 'build', 'dist', 'target',
     '.pytest_cache', '.mypy_cache', '.ruff_cache',
 })
-_SOURCE_EXTENSIONS = ('.py', '.go', '.rs', '.ts', '.tsx', '.js', '.jsx', '.json', '.c', '.cpp', '.h', '.sql', '.sh')
+_SOURCE_EXTENSIONS = ('.py', '.go', '.rs', '.ts', '.tsx', '.js', '.jsx', '.mjs', '.cjs', '.json', '.c', '.cpp', '.h', '.sql', '.sh')
 
 
 def bounded_workspace_manifest(workspace: Path, *, impl_limit: int = 16, test_limit: int = 6,

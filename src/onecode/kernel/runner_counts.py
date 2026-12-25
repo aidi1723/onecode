@@ -3,8 +3,35 @@ import json
 import re
 
 
+def _parse_node_test_counts(text: str, exit_code: int) -> tuple[int, int] | None:
+    rows = re.findall(r"^\s*(?:ℹ|#)\s+(tests|pass|fail|cancelled|skipped|todo)\s+(\d+)\s*$", text, re.MULTILINE)
+    if not rows:
+        return None
+    labels: dict[str, int] = {}
+    for label, count in rows:
+        if label in labels:
+            return None
+        labels[label] = int(count)
+    if not {"tests", "pass", "fail"}.issubset(labels):
+        return None
+    total = labels["tests"]
+    passed = labels["pass"]
+    failed = labels["fail"]
+    cancelled = labels.get("cancelled", 0)
+    skipped = labels.get("skipped", 0)
+    todo = labels.get("todo", 0)
+    if passed + failed + cancelled + skipped + todo != total:
+        return None
+    failed_eff = failed + cancelled
+    if (exit_code == 0 and failed_eff > 0) or (exit_code != 0 and failed_eff == 0):
+        return None
+    return passed, total
+
+
 def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: int) -> tuple[int, int] | None:
     text = stdout + '\n' + stderr
+    if runner == 'node':
+        return _parse_node_test_counts(text, exit_code)
     if runner == 'cargo':
         rows = re.findall(r'^test result: (ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored;', text, re.MULTILINE)
         if not rows:
@@ -63,6 +90,8 @@ def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: i
         total = len(cases)
     elif runner == 'npm':
         summaries = re.findall(r'^Tests:\s*(.+)$', text, re.MULTILINE)
+        if not summaries:
+            return _parse_node_test_counts(text, exit_code)
         if len(summaries) != 1:
             return None
         entries = re.findall(r'(\d+)\s+(passed|failed|skipped|todo|total)', summaries[0])

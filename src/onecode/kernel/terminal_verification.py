@@ -47,11 +47,19 @@ def _canonical_command(command: Sequence[str]) -> tuple[str, ...]:
             known_python.add(Path(path).resolve())
     if found and Path(found).resolve() in known_python:
         parts[0] = "<python>"
+    elif runner in {"node", "cargo", "go", "npm"} and found:
+        host_bin = shutil.which(runner)
+        if host_bin and Path(found).resolve() == Path(host_bin).resolve():
+            parts[0] = runner
     # Verbosity flags do not narrow runner selection. All other flags and argv
     # positions remain exact, including filters such as -k and discover paths.
     if runner in {"pytest", "py.test"}:
         start = 3 if "-m" in parts[:3] else 1
         parts = parts[:start] + [arg for arg in parts[start:] if arg not in {"-v", "-q"}]
+    elif runner == "cargo":
+        parts = parts[:2] + [arg for arg in parts[2:] if arg not in {"-q", "-v", "--offline"}]
+    elif runner == "go":
+        parts = parts[:2] + [arg for arg in parts[2:] if arg != "-v"]
     return tuple(parts)
 
 
@@ -105,9 +113,20 @@ def record_target_verification(
         expected = tuple(guarded_unittest_command(list(command)))
         protected_execution = (expected != tuple(command) and executed == expected
                                and unittest_completion_matches(observation.stdout, observation.stderr, observation.exit_code))
+    native_ok = True
+    if runner in {"cargo", "go", "npm", "node"}:
+        from onecode.kernel.native_verifiers import native_completed_verdict
+
+        exit_code = observation.exit_code
+        native_ok = (
+            isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and native_completed_verdict(command, exit_code, observation.stdout, observation.stderr) == ("passed", None, None)
+        )
     passed = bool(
-        runner in {"unittest", "pytest", "py.test"}
+        runner in {"unittest", "pytest", "py.test", "cargo", "go", "npm", "node"}
         and protected_execution
+        and native_ok
         and observation.status == "ok"
         and observation.exit_code == 0
         and observation.reason not in GUARD_AND_ENV_DENIAL_REASONS

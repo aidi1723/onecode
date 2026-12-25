@@ -213,19 +213,33 @@ def format_verifiers_markdown(workspace: Path) -> str:
 
 
 def format_verify_markdown(workspace: Path, verifier_arg: str) -> str:
+    from onecode.kernel.native_verifiers import detect_default_workspace_verifier
     from onecode.kernel.sandbox import SandboxConfig
     from onecode.kernel.verifier import resolve_verifier_specs, run_verifier
 
-    target = verifier_arg.strip() or ("python-unittest" if (workspace / "tests").is_dir() else "")
-    if not target:
-        return "当前工作区未检测到 `tests/`，请使用 `/verify <preset>` 指定校验器。"
-    try:
-        specs = resolve_verifier_specs(workspace, target)
-    except ValueError as exc:
-        return f"校验器无效：`{exc}`"
-    if not specs:
-        return "未选择任何校验器。"
-    spec = specs[0]
+    raw_arg = verifier_arg.strip()
+    if raw_arg:
+        try:
+            specs = resolve_verifier_specs(workspace, raw_arg)
+        except ValueError as exc:
+            return f"校验器无效：`{exc}`"
+        if not specs:
+            return "未选择任何校验器。"
+        spec = specs[0]
+    else:
+        detected = detect_default_workspace_verifier(workspace, timeout_ms=60_000)
+        if detected is not None:
+            spec = detected
+        elif (workspace / "tests").is_dir():
+            try:
+                specs = resolve_verifier_specs(workspace, "python-unittest")
+            except ValueError as exc:
+                return f"校验器无效：`{exc}`"
+            if not specs:
+                return "未选择任何校验器。"
+            spec = specs[0]
+        else:
+            return "当前工作区未检测到默认测试套件（Python/Node/Rust/Go），请使用 `/verify <preset>` 指定校验器。"
     checked = run_verifier(
         workspace,
         spec,

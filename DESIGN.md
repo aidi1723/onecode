@@ -6,7 +6,7 @@ Status: Approved visual direction
 
 > **History / 历史说明**：This file previously carried the working title
 > "OneWord v0.1.0-alpha" and later covered the removed Textual TUI. The product
-> name is **OneCode**, the shipped version is `1.9.0`, and interactive web chat
+> name is **OneCode**, the shipped version is `1.9.1`, and interactive web chat
 > is provided externally through **LibreChat v0.8.9** over `onecode serve`.
 
 ## Source

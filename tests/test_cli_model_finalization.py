@@ -215,7 +215,7 @@ class CliModelFinalizationTests(unittest.TestCase):
             "    def test_value(self): self.assertEqual(VALUE, 2)\n"
         )
         # Keep the terminal's own target selection out of this post-session test.
-        with patch("onecode.kernel.model_terminal._detect_workspace_unittest_hint", return_value=False):
+        with patch("onecode.kernel.terminal_prompt_projection._detect_workspace_unittest_hint", return_value=False):
             code, result = self.run_cli()
         self.assertEqual(code, 0)
         self.assertEqual([item["id"] for item in result["verifier_results"]], ["cli-contract"])

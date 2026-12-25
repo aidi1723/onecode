@@ -5,7 +5,6 @@ import hashlib
 import inspect
 import json
 import os
-import sys
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -15,7 +14,7 @@ from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.model_runtime_context import ModelTaskRuntimeContext, _record_kernel_fault
 from onecode.kernel.terminal_loop import TerminalAction, TerminalStep, run_terminal_session
 from onecode.kernel.terminal_observations import is_governance_enabled
-from onecode.kernel.terminal_prompt_projection import _detect_workspace_unittest_hint
+from onecode.kernel.native_verifiers import detect_default_workspace_verifier
 from onecode.kernel.workspace_snapshot import WorkspaceSnapshot
 from onecode.kernel.verifier import VerifierSpec
 
@@ -472,9 +471,11 @@ def _finalize_terminal_evidence(result: dict[str, Any], workspace: Path) -> None
 
 def _terminal_verifier_policy(ctx: ModelTaskRuntimeContext) -> tuple[VerifierSpec | None, Any]:
     """Infer only the writable terminal default; explicit policy retains its scope."""
-    spec = (VerifierSpec("python-unittest", [sys.executable, "-m", "unittest", "discover", "-s", "tests"], ".", 60000)
-            if ctx.verifier_specs is None and ctx.execution_scope != "read_only"
-            and (ctx.workspace / "tests").is_dir() and _detect_workspace_unittest_hint(ctx.workspace) else None)
+    spec = (
+        detect_default_workspace_verifier(ctx.workspace, timeout_ms=60000)
+        if ctx.verifier_specs is None and ctx.execution_scope != "read_only"
+        else None
+    )
     sandbox = ctx.sandbox_config
     if sandbox is not None and ctx.execution_scope == "read_only":
         sandbox = replace(sandbox, workspace_read_only=True)

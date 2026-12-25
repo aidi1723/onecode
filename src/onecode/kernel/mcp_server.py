@@ -333,19 +333,29 @@ def _verify(workspace: Path, verifier: str | None = None) -> dict[str, Any]:
             "stderr_tail": checked.stderr_tail[-1000:],
             "workspace": str(workspace),
         }
-    if not (workspace / "tests").is_dir():
-        return {"status": "skipped", "reason": "tests_absent", "workspace": str(workspace)}
-    checked = run_verifier(
-        workspace,
-        VerifierSpec(
+    from onecode.kernel.native_verifiers import detect_default_workspace_verifier
+
+    default_spec = detect_default_workspace_verifier(workspace, timeout_ms=60_000)
+    if default_spec is None:
+        if not (workspace / "tests").is_dir():
+            return {"status": "skipped", "reason": "tests_absent", "workspace": str(workspace)}
+        default_spec = VerifierSpec(
             id="python-unittest",
             command=["python3", "-m", "unittest", "discover", "-s", "tests"],
             cwd=".",
             timeout_ms=60_000,
-        ),
+        )
+    checked = run_verifier(
+        workspace,
+        default_spec,
         sandbox_config=SandboxConfig(workspace=workspace, timeout_seconds=60),
     )
-    return {"status": checked.status, "reason": checked.reason, "workspace": str(workspace)}
+    return {
+        "status": checked.status,
+        "reason": checked.reason,
+        "verifier_id": checked.id,
+        "workspace": str(workspace),
+    }
 
 
 _ALLOWED_MCP_AGENT_MODES = frozenset({"terminal", "phased_terminal", "classic"})

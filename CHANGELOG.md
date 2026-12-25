@@ -1,5 +1,17 @@
 # Changelog
 
+## [1.9.1] - 2026-12-25
+
+### Added & Fixed
+- **Multi-Language Default Verifier Detection & Certification (`native_verifiers.py`, `runner_counts.py`, `terminal_verification.py`, `terminal_runtime_policy.py`, `terminal_prompt_projection.py`, `workspace_observation.py`, `model_terminal.py`, `model_shared.py`, `mcp_server.py`, `web/chat_controls.py`)**:
+  - Added narrow shell-free `node --test` support in `native_test_runner()` / `native_verifier_allowed()` (only `--test-only`, `--test-force-exit`, and local targets) and recognized `node --test` as a verification command.
+  - Added `_parse_node_test_counts()` supporting Node spec (`ℹ`) and TAP (`#`) summaries (including `npm test` fallback when Jest `Tests:` is absent), rejecting duplicate summaries, empty runs, and inconsistent `fail`/`cancelled` counts.
+  - Fixed `native_completed_verdict()` so lowercase `fail 0` in passing `node --test` output is not misclassified as a failure while keeping uppercase `FAIL`/`FAILED`/`ERROR` and runtime-error checks strict.
+  - Added `detect_default_workspace_verifier()` across terminal sessions, `_with_sandbox_tests()`, MCP `onecode_verify`, and Web `/verify` (priority: Python `unittest` → `node --test` → `cargo test` → `go test ./...` → `npm test`, preserving `VERIFIER_POLICY_PRESETS` compatibility).
+  - Enabled `terminal_verification.py` to certify `node`, `cargo`, `go`, and `npm` target runs (canonicalizing binary paths and non-narrowing flags `-q`/`-v`/`--offline` for `cargo`, `-v` for `go`) while requiring `native_completed_verdict() == ("passed", None, None)` and zero source mutations.
+  - Added `.mjs` and `.cjs` to `_SOURCE_EXTENSIONS`.
+- **Tests**: Added `tests/test_v191_multilang_verifiers.py` covering narrow allowlists, spec/TAP counts, verdict checks, auto-detection priority, target certification, and a real `node --test` `TerminalSession` run.
+
 ## [1.9.0] - 2026-12-25
 
 ### Fixed & Hardened
