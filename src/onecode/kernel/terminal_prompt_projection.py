@@ -151,7 +151,7 @@ def _session_has_modifications(
         target_rel = line[3:].strip()
         if " -> " in target_rel:
             target_rel = target_rel.split(" -> ", 1)[1].strip()
-        if _is_internal_evidence_path(target_rel) or is_any_test_path(target_rel):
+        if _is_internal_evidence_path(target_rel) or is_any_test_path(target_rel, workspace=workspace):
             continue
         return True
     return False

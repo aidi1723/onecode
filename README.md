@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.7.3`）
+### 自托管受控自主编码智能体内核（`v1.8.0`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.7.3)                                      |
+|                                        OneCode Kernel (v1.8.0)                                      |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -60,8 +60,8 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 ### 3. Industrial Gateway & Network Jitter Resilience / 工控网关与网络抖动容灾
 - **Native SSE Chunked Streaming (`ONECODE_STREAM_CHAT=1`)**: Prevents 30s/100s origin proxy timeouts (such as HTTP 524 behind CDNs or industrial gateways) during long model reasoning turns.  
   **原生 SSE 流式引擎**：有效避免长程推理请求被前置网关或 CDN（如 HTTP 524 Origin Time-out）强行中断。
-- **Exponential Backoff with Full Jitter & Checkpoint Resume**: Handles transient NIC/gateway resets with stateful resume (`--resume-from`) so intermediate artifacts are preserved without redundant rewrites.  
-  **全抖动指数退避与断点续传**：内置容错重试状态机并结合断点续传（`--resume-from`），降低弱网丢包导致的进度丢失。
+- **Exponential Backoff with Full Jitter, Multi-Endpoint Failover & Checkpoint Resume**: Supports ordered `fallback_endpoints` (`ONECODE_FALLBACK_ENDPOINTS` / `onecode config set-model --fallback-*`) with frozen-wire-safe turn-level failover (fresh re-plan + `body_sha256` verification + sticky channel promotion) and stateful resume (`--resume-from`) so transient outages do not lose progress or bypass hard budgets.  
+  **全抖动指数退避、多端点故障切换与断点续传**：支持有序备用端点配置（`ONECODE_FALLBACK_ENDPOINTS` / `onecode config set-model --fallback-*`），在保持冻结请求字节不可变的前提下执行轮次级重新规划、摘要校验与粘性通道切换，并结合断点续传（`--resume-from`）降低弱网中断损失。
 
 ### 4. Evaluated Industrial Benchmark Domains / 已验证的工业基准测试场景题材
 *(Note: standards below describe external benchmark problem domains solved during evaluation; the OneCode kernel itself ships no built-in protocol stack or safety-PLC runtime.)*

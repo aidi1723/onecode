@@ -23,10 +23,20 @@ from onecode.kernel.verifier import VerifierSpec
 class _TerminalProviderAdapter:
     manages_model_budget = True
     supports_request_planning = True
-    def __init__(self, inner: Any, model: str, timeout: float) -> None:
+    def __init__(
+        self,
+        inner: Any,
+        model: str,
+        timeout: float,
+        *,
+        fallback_providers: Sequence[tuple[Any, str]] = (),
+    ) -> None:
         self.inner = inner
         self.model = model
         self.timeout = timeout
+        self._channels: list[tuple[Any, str]] = [(inner, model), *list(fallback_providers)]
+        self.active_channel_index: int = 0
+        self.failover_events: list[dict[str, Any]] = []
         self.recommended_temperature: float = 0.2
         self.last_recommended_temperature: float | None = None
         self.last_transmitted_temperature: float | None = None
@@ -34,14 +44,50 @@ class _TerminalProviderAdapter:
         self.temperature_transmission_status: str = "not_called"
         self.last_wire_dispatch: dict[str, Any] | None = None
 
+    def has_failover_channels(self) -> bool:
+        return len(self._channels) > 1
+
+    def failover_candidates(self) -> list[tuple[int, "_TerminalProviderAdapter"]]:
+        candidates: list[tuple[int, _TerminalProviderAdapter]] = []
+        for idx, (inner, model) in enumerate(self._channels):
+            if idx == self.active_channel_index:
+                continue
+            adapter = _TerminalProviderAdapter(inner, model, self.timeout)
+            adapter.recommended_temperature = self.recommended_temperature
+            candidates.append((idx, adapter))
+        return candidates
+
+    def promote_failover_channel(self, channel_index: int, *, reason: str) -> dict[str, Any]:
+        if not (0 <= channel_index < len(self._channels)):
+            raise ValueError("failover channel index out of range")
+        prev_inner, prev_model = self._channels[self.active_channel_index]
+        next_inner, next_model = self._channels[channel_index]
+        event: dict[str, Any] = {
+            "from_endpoint": str(getattr(prev_inner, "endpoint", "") or ""),
+            "from_model": prev_model,
+            "to_endpoint": str(getattr(next_inner, "endpoint", "") or ""),
+            "to_model": next_model,
+            "channel_index": channel_index,
+            "reason": str(reason or "")[:200],
+        }
+        self.active_channel_index = channel_index
+        self.inner = next_inner
+        self.model = next_model
+        self.failover_events.append(event)
+        return dict(event)
+
     def control_telemetry(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "recommended_temperature": self.recommended_temperature,
             "last_recommended_temperature": self.last_recommended_temperature,
             "transmitted_temperature": self.last_transmitted_temperature,
             "temperature_applied": self.last_temperature_applied,
             "temperature_transmission_status": self.temperature_transmission_status,
         }
+        if self.has_failover_channels() or self.failover_events:
+            payload["active_model"] = self.model
+            payload["failover_events"] = [dict(ev) for ev in self.failover_events]
+        return payload
 
     def prepare_complete_request(self, prompt: str) -> Any:
         """Forward pure preparation only when the wrapped provider supports it."""
@@ -484,6 +530,9 @@ _FORWARDED_TERMINAL_RESULT_KEYS = (
     "verifier_receipt",
     "provider_failure",
     "baseline_handoff",
+    "milestones_total",
+    "milestones_completed",
+    "milestones",
 )
 
 
@@ -582,7 +631,12 @@ def _run_terminal_model_task(
         except OSError:
             pass
 
-    adapted_provider = _TerminalProviderAdapter(ctx.active_provider, ctx.resolved_model, ctx.http_timeout_seconds)
+    adapted_provider = _TerminalProviderAdapter(
+        ctx.active_provider,
+        ctx.resolved_model,
+        ctx.http_timeout_seconds,
+        fallback_providers=ctx.fallback_providers,
+    )
 
     phase_tracker: dict[str, Any] = {
         "workspace": ctx.workspace,

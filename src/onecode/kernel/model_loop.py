@@ -170,6 +170,33 @@ def _execute_model_task(
         active_provider = build_provider(
             resolved_api_key, provider_config.provider_kind, req.endpoint, model=req.model
         )
+        from onecode.kernel.effective_model_config import resolve_fallback_endpoints
+        from onecode.kernel.model_config import read_model_config
+
+        try:
+            stored_cfg = read_model_config(include_secret=True)
+        except (OSError, ValueError):
+            stored_cfg = {}
+        fb_configs = resolve_fallback_endpoints(
+            os.environ,
+            stored_cfg,
+            primary_endpoint=provider_config.endpoint,
+            default_provider=provider_config.provider_kind,
+            default_model=resolved_model,
+        )
+        fallback_providers = tuple(
+            (
+                build_provider(fb.api_key, fb.provider, fb.endpoint, model=fb.model or resolved_model),
+                fb.model or resolved_model,
+            )
+            for fb in fb_configs
+        )
+        if fallback_providers:
+            if hasattr(active_provider, "turn_wire_max_attempts"):
+                active_provider.turn_wire_max_attempts = 1
+            for fb_provider, _ in fallback_providers:
+                if hasattr(fb_provider, "turn_wire_max_attempts"):
+                    fb_provider.turn_wire_max_attempts = 1
     else:
         # An explicitly injected provider (normally a local test/provider adapter)
         # owns authentication itself. Do not require or consult process-global API
@@ -181,6 +208,7 @@ def _execute_model_task(
         provider_config = build_provider_config(req.provider_kind, endpoint=req.endpoint, model=req.model)
         resolved_model = provider_config.model
         active_provider = req.provider
+        fallback_providers = ()
     route, planning_context = resolve_safe_agent_planning_context(task, req.task_mode, req.safe_agent_route)
     if req.verifier_specs is not None:
         planning_context = {**planning_context, "verifier_targets": [
@@ -230,6 +258,7 @@ def _execute_model_task(
         verifier_specs=req.verifier_specs,
         require_modification=req.require_modification,
         runtime_budget=req.runtime_budget,
+        fallback_providers=fallback_providers,
     )
     if effective_agent_mode in {"terminal", "phased", "phased_terminal"} or is_phased:
         return _run_terminal_model_task(runtime_ctx)

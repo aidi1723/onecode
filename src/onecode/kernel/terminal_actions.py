@@ -566,7 +566,7 @@ def _run_command_with_runner_adaptation(
 def _snapshot_py_impl_bytes(workspace: Path, pre_hashes: Mapping[str, str]) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
     for rel in list(pre_hashes)[:64]:
-        if rel.endswith(".py") and not is_any_test_path(rel):
+        if rel.endswith(".py") and not is_any_test_path(rel, workspace=workspace):
             try:
                 out[rel] = (workspace / rel).read_bytes()
             except OSError:
@@ -1133,7 +1133,7 @@ def _attach_mutations(session: Any, observation: TerminalObservation,
                       before: Mapping[str, str | None], after: Mapping[str, str | None]) -> TerminalObservation:
     changes = {rel: {"before_sha256": before.get(rel), "after_sha256": after.get(rel)}
                for rel in sorted(set(before) | set(after))
-               if before.get(rel) != after.get(rel) and not is_any_test_path(rel)}
+               if before.get(rel) != after.get(rel) and not is_any_test_path(rel, workspace=session.workspace)}
     for rel, values in changes.items():
         session._mutation_baselines.setdefault(rel, values["before_sha256"])
         session._owned_content_hashes[rel] = values['after_sha256']
@@ -1186,7 +1186,7 @@ def _execute_write_file_raw(session: Any, action: TerminalAction) -> TerminalObs
     if not isinstance(action.content, str):
         return TerminalObservation("write_file", "error", reason="invalid_action",
                                    stderr="write_file requires explicit string content.", changed_paths=())
-    if is_any_test_path(action.path):
+    if is_any_test_path(action.path, workspace=session.workspace):
         return TerminalObservation(
             action_type="write_file",
             status="blocked",
@@ -1244,7 +1244,7 @@ def _execute_patch_raw(session: Any, action: TerminalAction) -> TerminalObservat
         )
     if not action.path:
         return TerminalObservation(action_type="patch", status="error", reason="empty_path", stderr="Path cannot be empty.")
-    if is_any_test_path(action.path):
+    if is_any_test_path(action.path, workspace=session.workspace):
         return TerminalObservation(
             action_type="patch",
             status="blocked",

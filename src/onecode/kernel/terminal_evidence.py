@@ -325,7 +325,7 @@ def _explicit_verifiers_resolve_failure(session: Any, step: TerminalStep) -> boo
 
 def _net_modified_paths(session: Any) -> set[str]:
     return {rel for rel, before in session._mutation_baselines.items()
-            if _path_digest(session.workspace, rel) != before and not is_any_test_path(rel)}
+            if _path_digest(session.workspace, rel) != before and not is_any_test_path(rel, workspace=session.workspace)}
 
 def _record_step_write_undo(session: Any, relative_path: str) -> None:
     """Capture pre-step bytes for single-step hard-gate undo and baseline checkpoint rollback."""
@@ -672,7 +672,7 @@ def _collect_step_evidence(
         not src_targets
         and action.path
         and any(action.path.endswith(ext) for ext in _RECOGNIZED_SOURCE_EXTENSIONS)
-        and not is_any_test_path(action.path)
+        and not is_any_test_path(action.path, workspace=session.workspace)
     ):
         candidate = session.workspace / action.path
         if candidate.is_file():
@@ -795,7 +795,7 @@ def _update_session_evidence_state(
     modified_now = bool(measured)
     if measured is None:  # Compatibility for externally constructed historical observations.
         modified_now = action.action_type in {"patch", "write_file"} and observation.status == "ok"
-        if modified_now and action.path and not is_any_test_path(action.path):
+        if modified_now and action.path and not is_any_test_path(action.path, workspace=session.workspace):
             modified.add(action.path)
     else:
         state["modified"] = _net_modified_paths(session)

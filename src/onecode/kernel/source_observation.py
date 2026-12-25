@@ -25,7 +25,7 @@ def source_paths(workspace: Path, *, max_entries: int = 20000) -> Iterator[Path]
         for name in sorted(files):
             path = base / name
             relative = path.relative_to(workspace).as_posix()
-            if name.endswith(('.pyc', '.pyo')) or is_any_test_path(relative):
+            if name.endswith(('.pyc', '.pyo')) or is_any_test_path(relative, workspace=workspace):
                 continue
             yield path
 

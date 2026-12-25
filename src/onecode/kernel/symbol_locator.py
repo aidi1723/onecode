@@ -15,9 +15,10 @@ import os
 from pathlib import Path
 import posixpath
 import re
+import stat
 from typing import Any
 
-from onecode.kernel.path_guard import PathGuard
+from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.preset_tests import is_preset_test_path
 from onecode.kernel.symbol_parsers import (
     GoSymbolScanner,
@@ -54,29 +55,130 @@ def _is_test_symbol(name: str) -> bool:
     return False
 
 
-def is_any_test_path(path: str) -> bool:
+_FRAMEWORK_TEST_EXCLUDED_SEGMENTS = frozenset({"tests", "spec", "__tests__"})
+_FRAMEWORK_TEST_EXCLUDED_FILES = frozenset({"test.py", "tests.py", "conftest.py"})
+_MAX_FRAMEWORK_SUPPORT_BYTES = 512 * 1024
+
+
+def _ast_contains_test_entrypoint(tree: ast.AST) -> bool:
+    unittest_modules = {"unittest"}
+    unittest_main_names: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name == "unittest":
+                    unittest_modules.add(alias.asname or alias.name)
+        elif isinstance(node, ast.ImportFrom) and node.module == "unittest":
+            for alias in node.names:
+                if alias.name == "main":
+                    unittest_main_names.add(alias.asname or alias.name)
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
+            return True
+        if isinstance(node, ast.Call):
+            func = node.func
+            if isinstance(func, ast.Name) and func.id in unittest_main_names:
+                return True
+            if (
+                isinstance(func, ast.Attribute)
+                and func.attr == "main"
+                and isinstance(func.value, ast.Name)
+                and func.value.id in unittest_modules
+            ):
+                return True
+    return False
+
+
+def _is_framework_test_support_module(raw_path: str, workspace: Path) -> bool:
+    """Return True only when a nested `<pkg>/test/<mod>.py` is proven library code."""
+    rel = raw_path.replace("\\", "/").strip()
+    while rel.startswith("./"):
+        rel = rel[2:]
+    if not rel or rel.startswith("/"):
+        return False
+    parts = rel.split("/")
+    if any(not part or part in {".", ".."} for part in parts):
+        return False
+    folded_parts = [part.casefold() for part in parts]
+    if any(part in _FRAMEWORK_TEST_EXCLUDED_SEGMENTS for part in folded_parts):
+        return False
+    test_indices = [idx for idx, part in enumerate(folded_parts[:-1]) if part == "test"]
+    if not test_indices or test_indices[0] < 1:
+        return False
+    base = folded_parts[-1]
+    if not base.endswith(".py"):
+        return False
+    if (
+        base in _FRAMEWORK_TEST_EXCLUDED_FILES
+        or base.startswith("test_")
+        or base.endswith("_test.py")
+        or ".test." in base
+        or ".spec." in base
+    ):
+        return False
+    pkg_start = 1 if folded_parts[0] == "src" and len(parts) >= 4 and test_indices[0] >= 2 else 0
+    try:
+        root = workspace.resolve()
+        tests_dir = root / "tests"
+        if tests_dir.is_symlink() or not tests_dir.is_dir():
+            return False
+        cur = root
+        for idx, part in enumerate(parts[:-1]):
+            cur = cur / part
+            if cur.is_symlink() or not cur.is_dir():
+                return False
+            if idx >= pkg_start:
+                init_py = cur / "__init__.py"
+                if init_py.is_symlink() or not init_py.is_file():
+                    return False
+                init_stat = init_py.stat(follow_symlinks=False)
+                if not stat.S_ISREG(init_stat.st_mode):
+                    return False
+        target = PathGuard.resolve_target(root, rel)
+        if target.is_symlink() or not target.is_file():
+            return False
+        with PathGuard.open_contained(target, root) as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_size > _MAX_FRAMEWORK_SUPPORT_BYTES:
+                return False
+            raw = handle.read(_MAX_FRAMEWORK_SUPPORT_BYTES + 1)
+        if len(raw) > _MAX_FRAMEWORK_SUPPORT_BYTES:
+            return False
+        tree = ast.parse(raw.decode("utf-8"), filename=rel)
+    except (OSError, PathGuardError, UnicodeDecodeError, SyntaxError, ValueError):
+        return False
+    return not _ast_contains_test_entrypoint(tree)
+
+
+def is_any_test_path(path: str, *, workspace: Path | None = None) -> bool:
     """Identifies test files across Python, Go, TypeScript/JavaScript, Rust, Ruby, etc."""
     if not isinstance(path, str) or not path.strip():
         return False
     norm = path.replace("\\", "/").casefold()
     if norm.endswith((".pyc", ".pyo", ".pyd")) or "/__pycache__/" in norm or norm.startswith("__pycache__/"):
         return False
-    if is_preset_test_path(path):
-        return True
-    if "/tests/" in norm or norm.startswith("tests/") or norm == "tests":
-        return True
-    if "/test/" in norm or norm.startswith("test/") or norm == "test":
-        return True
-    if "/spec/" in norm or norm.startswith("spec/") or norm == "spec":
-        return True
-    if "/__tests__/" in norm or norm.startswith("__tests__/"):
-        return True
     base = posixpath.basename(norm)
     if ".test." in base or ".spec." in base:
         return True
     if base.startswith("test_") and base.endswith((".py", ".pyw", ".rb")):
         return True
     if base.endswith(("_test.go", "_test.rs", "tests.rs", "_test.py", "_test.js", "_test.ts", "_spec.rb", "_test.rb")):
+        return True
+    if "/tests/" in norm or norm.startswith("tests/") or norm == "tests":
+        return True
+    if "/spec/" in norm or norm.startswith("spec/") or norm == "spec":
+        return True
+    if "/__tests__/" in norm or norm.startswith("__tests__/"):
+        return True
+    if norm.startswith("test/") or norm == "test":
+        return True
+    if is_preset_test_path(path):
+        if workspace is not None and _is_framework_test_support_module(path, workspace):
+            return False
+        return True
+    if "/test/" in norm:
+        if workspace is not None and _is_framework_test_support_module(path, workspace):
+            return False
         return True
     return False
 
@@ -782,7 +884,7 @@ class SymbolLocator:
         """Extract code tokens from the test function body containing the failure line."""
         tokens: list[str] = []
         for frame in frames:
-            if not is_any_test_path(frame.file_path):
+            if not is_any_test_path(frame.file_path, workspace=self.workspace):
                 continue
             test_file = self.workspace / frame.file_path
             if not test_file.is_file():
@@ -825,7 +927,7 @@ class SymbolLocator:
 
         # Step 1: Traverse stack frames from bottom (closest to failure) to top
         for frame_idx, frame in enumerate(reversed(frames)):
-            is_test = is_any_test_path(frame.file_path)
+            is_test = is_any_test_path(frame.file_path, workspace=self.workspace)
             depth_weight = 1.0 - (frame_idx * 0.15)
             depth_weight = max(depth_weight, 0.4)
 
@@ -858,14 +960,14 @@ class SymbolLocator:
         test_path = test_file_hint
         if not test_path and frames:
             for f in frames:
-                if is_any_test_path(f.file_path):
+                if is_any_test_path(f.file_path, workspace=self.workspace):
                     test_path = f.file_path
                     break
 
         if not test_path:
             for match in _PYTEST_FAIL_RE.finditer(failure_text):
                 p = match.group("path")
-                if p and is_any_test_path(p):
+                if p and is_any_test_path(p, workspace=self.workspace):
                     test_path = p
                     break
 
@@ -903,7 +1005,7 @@ class SymbolLocator:
         for sym_name in candidate_symbols:
             defs = self.index.symbols_by_name.get(sym_name, [])
             for sym in defs:
-                is_test = is_any_test_path(sym.file_path)
+                is_test = is_any_test_path(sym.file_path, workspace=self.workspace)
                 key = (sym.file_path, sym.name, sym.line_start)
                 if key not in seen_keys:
                     seen_keys.add(key)
@@ -1034,11 +1136,11 @@ def _build_symbol_graph(
     if max_hops >= 2:
         for hop1 in callees:
             for sym1 in index.symbols_by_name.get(hop1, []):
-                if is_any_test_path(sym1.file_path):
+                if is_any_test_path(sym1.file_path, workspace=index.workspace):
                     continue
                 for hop2 in _callees_for_symbol(index, sym1):
                     for sym2 in index.symbols_by_name.get(hop2, []):
-                        if is_any_test_path(sym2.file_path):
+                        if is_any_test_path(sym2.file_path, workspace=index.workspace):
                             continue
                         edge2 = (hop1, sym2.file_path, hop2)
                         if edge2 not in callees_2hop:
@@ -1074,7 +1176,7 @@ def _expand_call_and_inheritance_edges(
             hop1_callees = list(index.callees_by_symbol.get((location.file_path, caller_name), []))
         for callee in hop1_callees:
             for sym in index.symbols_by_name.get(callee, []):
-                if is_any_test_path(sym.file_path):
+                if is_any_test_path(sym.file_path, workspace=index.workspace):
                     continue
                 hop1_nodes.append((callee, sym, location.file_path, caller_name))
                 key = (sym.file_path, sym.name, sym.line_start)
@@ -1098,7 +1200,7 @@ def _expand_call_and_inheritance_edges(
     for hop1_name, hop1_sym, origin_file, origin_caller in hop1_nodes:
         for hop2_name in _callees_for_symbol(index, hop1_sym):
             for sym2 in index.symbols_by_name.get(hop2_name, []):
-                if is_any_test_path(sym2.file_path):
+                if is_any_test_path(sym2.file_path, workspace=index.workspace):
                     continue
                 key = (sym2.file_path, sym2.name, sym2.line_start)
                 if key in seen_keys:
@@ -1132,11 +1234,11 @@ def _expand_call_and_inheritance_edges(
 
     for cls_name, origin_file, wanted_attr in mro_queries:
         for base_sym in index.resolve_mro_bases(cls_name):
-            if is_any_test_path(base_sym.file_path):
+            if is_any_test_path(base_sym.file_path, workspace=index.workspace):
                 continue
             if wanted_attr:
                 for base_method in index.symbols_by_name.get(f"{base_sym.name}.{wanted_attr}", []):
-                    if is_any_test_path(base_method.file_path):
+                    if is_any_test_path(base_method.file_path, workspace=index.workspace):
                         continue
                     mkey = (base_method.file_path, base_method.name, base_method.line_start)
                     if mkey not in seen_keys:

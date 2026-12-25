@@ -1,15 +1,35 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import json
 import os
 from typing import Mapping, Any
 
-from onecode.kernel.model_config import DEFAULT_MODEL_PROVIDER
+from onecode.kernel.model_config import DEFAULT_MODEL_PROVIDER, mask_api_key
 from onecode.kernel.model_provider import api_key_from_env, build_provider_config
 
 
 DEFAULT_MODEL_TIMEOUT_SECONDS = 60.0
 MAX_MODEL_TIMEOUT_SECONDS = 600.0
+
+
+@dataclass(frozen=True)
+class FallbackEndpointConfig:
+    provider: str
+    endpoint: str
+    model: str | None
+    api_key: str
+    source: str
+
+    def public(self) -> dict[str, object]:
+        return {
+            "provider": self.provider,
+            "endpoint": self.endpoint,
+            "model": self.model,
+            "api_key_configured": bool(self.api_key),
+            "api_key_preview": mask_api_key(self.api_key),
+            "source": self.source,
+        }
 
 
 @dataclass(frozen=True)
@@ -19,6 +39,7 @@ class EffectiveModelConfig:
     model: str
     api_key: str | None
     public: dict[str, object]
+    fallback_endpoints: tuple[FallbackEndpointConfig, ...] = ()
 
 
 def model_timeout_seconds_from_env() -> float:
@@ -45,6 +66,85 @@ def canonical_model_environment(environment: Mapping[str, str]) -> dict[str, str
                 result[canonical] = value
                 break
     return result
+
+
+def resolve_fallback_endpoints(
+    environment: Mapping[str, str],
+    stored_config: Mapping[str, Any],
+    *,
+    primary_endpoint: str = "",
+    default_provider: str = DEFAULT_MODEL_PROVIDER,
+    default_model: str | None = None,
+) -> tuple[FallbackEndpointConfig, ...]:
+    candidates: list[tuple[dict[str, Any], str]] = []
+    raw_env_list = environment.get("ONECODE_FALLBACK_ENDPOINTS", "").strip()
+    if raw_env_list:
+        try:
+            parsed = json.loads(raw_env_list)
+        except json.JSONDecodeError as exc:
+            raise ValueError("ONECODE_FALLBACK_ENDPOINTS must be valid JSON array") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("ONECODE_FALLBACK_ENDPOINTS must be a JSON array")
+        for item in parsed:
+            if not isinstance(item, dict):
+                raise ValueError("each ONECODE_FALLBACK_ENDPOINTS entry must be an object")
+            candidates.append((item, "environment"))
+    legacy_endpoint = environment.get("ONECODE_FALLBACK_ENDPOINT", "").strip()
+    legacy_key = environment.get("ONECODE_FALLBACK_API_KEY", "").strip()
+    if legacy_endpoint and legacy_key:
+        candidates.append((
+            {
+                "endpoint": legacy_endpoint,
+                "api_key": legacy_key,
+                "model": environment.get("ONECODE_FALLBACK_MODEL", "").strip() or None,
+                "provider": environment.get("ONECODE_FALLBACK_PROVIDER", "").strip() or default_provider,
+            },
+            "environment",
+        ))
+    raw_stored = stored_config.get("fallback_endpoints")
+    if isinstance(raw_stored, list):
+        for item in raw_stored:
+            if isinstance(item, dict):
+                candidates.append((item, "stored"))
+
+    primary_norm = ""
+    if primary_endpoint.strip():
+        primary_norm = build_provider_config(default_provider, primary_endpoint, default_model).endpoint
+    seen: set[tuple[str, str | None]] = set()
+    resolved: list[FallbackEndpointConfig] = []
+    for entry, source in candidates:
+        raw_ep = entry.get("endpoint")
+        raw_key = entry.get("api_key")
+        if not isinstance(raw_ep, str) or not raw_ep.strip():
+            continue
+        if not isinstance(raw_key, str) or not raw_key.strip():
+            continue
+        raw_provider = entry.get("provider")
+        fb_provider = (
+            raw_provider.strip()
+            if isinstance(raw_provider, str) and raw_provider.strip()
+            else default_provider
+        )
+        raw_model = entry.get("model")
+        fb_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        fb_cfg = build_provider_config(fb_provider, raw_ep.strip(), fb_model or default_model)
+        eff_model = fb_model or default_model
+        if primary_norm and fb_cfg.endpoint == primary_norm and (eff_model == default_model):
+            continue
+        dedup_key = (fb_cfg.endpoint, fb_cfg.model)
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        resolved.append(
+            FallbackEndpointConfig(
+                provider=fb_cfg.provider_kind,
+                endpoint=fb_cfg.endpoint,
+                model=fb_cfg.model,
+                api_key=raw_key.strip(),
+                source=source,
+            )
+        )
+    return tuple(resolved)
 
 
 def resolve_effective_model_config(
@@ -86,11 +186,19 @@ def resolve_effective_model_config(
     selected_key, api_key_source = _value_with_source(
         api_key, environment_key, stored_api_key, None,
     )
+    fallbacks = resolve_fallback_endpoints(
+        environment,
+        stored_config,
+        primary_endpoint=config.endpoint,
+        default_provider=selected_provider,
+        default_model=config.model,
+    )
     return EffectiveModelConfig(
         provider=selected_provider,
         endpoint=config.endpoint,
         model=config.model,
         api_key=selected_key,
+        fallback_endpoints=fallbacks,
         public={
             "provider": selected_provider,
             "provider_source": provider_source,
@@ -100,6 +208,8 @@ def resolve_effective_model_config(
             "model_source": model_source,
             "api_key_configured": selected_key is not None,
             "api_key_source": api_key_source,
+            "fallback_endpoints": [item.public() for item in fallbacks],
+            "fallback_endpoints_count": len(fallbacks),
         },
     )
 

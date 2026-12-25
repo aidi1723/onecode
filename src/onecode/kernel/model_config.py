@@ -12,6 +12,7 @@ from typing import Any, cast
 
 
 MAX_RESPONSE_BYTES = 2_000_000
+MAX_FALLBACK_ENDPOINTS = 8
 
 
 DEFAULT_ONECODE_MODEL = "gpt-5.5"
@@ -138,6 +139,56 @@ def endpoint_authority(endpoint: str) -> tuple[str, str, int | None]:
     return (parsed.scheme.lower(), (parsed.hostname or "").lower(), parsed.port)
 
 
+def normalize_fallback_endpoints(entries: Any) -> list[dict[str, Any]]:
+    if not isinstance(entries, list):
+        raise ValueError("fallback_endpoints must be a list")
+    if len(entries) > MAX_FALLBACK_ENDPOINTS:
+        raise ValueError(f"fallback_endpoints supports at most {MAX_FALLBACK_ENDPOINTS} entries")
+    normalized: list[dict[str, Any]] = []
+    for item in entries:
+        if not isinstance(item, dict):
+            raise ValueError("each fallback endpoint entry must be an object")
+        raw_endpoint = item.get("endpoint")
+        if not isinstance(raw_endpoint, str) or raw_endpoint.strip() == "":
+            raise ValueError("fallback endpoint is required")
+        fb_endpoint = normalize_endpoint_url(raw_endpoint)
+        raw_key = item.get("api_key")
+        fb_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if fb_key == "":
+            raise ValueError("fallback api_key is required")
+        raw_provider = item.get("provider")
+        fb_provider = (
+            raw_provider.strip()
+            if isinstance(raw_provider, str) and raw_provider.strip()
+            else DEFAULT_MODEL_PROVIDER
+        )
+        raw_model = item.get("model")
+        fb_model = raw_model.strip() if isinstance(raw_model, str) and raw_model.strip() else None
+        entry: dict[str, Any] = {
+            "provider": fb_provider,
+            "endpoint": fb_endpoint,
+            "api_key": fb_key,
+        }
+        if fb_model is not None:
+            entry["model"] = fb_model
+        normalized.append(entry)
+    return normalized
+
+
+def _redact_fallback_entry(entry: dict[str, Any], *, include_secret: bool) -> dict[str, Any]:
+    api_key = entry.get("api_key") if isinstance(entry.get("api_key"), str) else ""
+    out: dict[str, Any] = {
+        "provider": entry.get("provider") if isinstance(entry.get("provider"), str) else DEFAULT_MODEL_PROVIDER,
+        "endpoint": entry.get("endpoint", ""),
+        "model": entry.get("model") if isinstance(entry.get("model"), str) else None,
+        "api_key_configured": bool(api_key),
+        "api_key_preview": mask_api_key(api_key),
+    }
+    if include_secret:
+        out["api_key"] = api_key
+    return out
+
+
 def write_model_config(
     *,
     endpoint: str,
@@ -146,20 +197,36 @@ def write_model_config(
     provider: str = DEFAULT_MODEL_PROVIDER,
     models: list[str] | None = None,
     preserve_existing_secret: bool = False,
+    fallback_endpoints: list[dict[str, Any]] | None = None,
+    preserve_existing_fallbacks: bool = True,
 ) -> dict[str, Any]:
     if not isinstance(endpoint, str) or endpoint.strip() == "":
         raise ValueError("endpoint is required")
     normalized_endpoint = normalize_endpoint_url(endpoint)
     existing_secret = ""
     existing_endpoint = ""
-    if preserve_existing_secret:
+    existing_fallbacks: list[dict[str, Any]] = []
+    if preserve_existing_secret or (fallback_endpoints is None and preserve_existing_fallbacks):
         try:
             existing = read_model_config(include_secret=True)
             existing_secret = existing.get("api_key", "") if isinstance(existing.get("api_key"), str) else ""
             existing_endpoint = existing.get("endpoint", "") if isinstance(existing.get("endpoint"), str) else ""
+            raw_existing_fb = existing.get("fallback_endpoints")
+            if isinstance(raw_existing_fb, list):
+                existing_fallbacks = [
+                    {
+                        "provider": item.get("provider") or DEFAULT_MODEL_PROVIDER,
+                        "endpoint": item.get("endpoint", ""),
+                        "api_key": item.get("api_key", ""),
+                        **({"model": item["model"]} if item.get("model") else {}),
+                    }
+                    for item in raw_existing_fb
+                    if isinstance(item, dict) and item.get("endpoint") and item.get("api_key")
+                ]
         except (ValueError, json.JSONDecodeError):
             existing_secret = ""
             existing_endpoint = ""
+            existing_fallbacks = []
     selected_api_key = api_key.strip() if isinstance(api_key, str) else ""
     if selected_api_key == "" and preserve_existing_secret:
         if existing_endpoint and endpoint_authority(existing_endpoint) != endpoint_authority(normalized_endpoint):
@@ -177,6 +244,12 @@ def write_model_config(
     }
     if models is not None:
         payload["models"] = sorted(dict.fromkeys(item for item in models if isinstance(item, str) and item.strip()))
+    if fallback_endpoints is not None:
+        normalized_fb = normalize_fallback_endpoints(fallback_endpoints)
+        if normalized_fb:
+            payload["fallback_endpoints"] = normalized_fb
+    elif preserve_existing_fallbacks and existing_fallbacks:
+        payload["fallback_endpoints"] = existing_fallbacks
     write_private_text(path, json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n")
     return read_model_config()
 
@@ -193,6 +266,7 @@ def read_model_config(*, include_secret: bool = False) -> dict[str, Any]:
             "models": [],
             "api_key_configured": False,
             "api_key_preview": None,
+            "fallback_endpoints": [],
         }
     payload = path.read_text(encoding="utf-8")
     try:
@@ -203,6 +277,25 @@ def read_model_config(*, include_secret: bool = False) -> dict[str, Any]:
         raise ValueError("model config must be a JSON object")
     config_payload = parsed
     api_key = config_payload.get("api_key") if isinstance(config_payload.get("api_key"), str) else ""
+    raw_fallbacks = config_payload.get("fallback_endpoints")
+    fallbacks: list[dict[str, Any]] = []
+    if isinstance(raw_fallbacks, list):
+        for item in raw_fallbacks:
+            if not isinstance(item, dict):
+                continue
+            raw_ep = item.get("endpoint")
+            if not isinstance(raw_ep, str) or not raw_ep.strip():
+                continue
+            try:
+                entry = {
+                    "provider": item.get("provider") if isinstance(item.get("provider"), str) else DEFAULT_MODEL_PROVIDER,
+                    "endpoint": normalize_endpoint_url(raw_ep),
+                    "model": item.get("model") if isinstance(item.get("model"), str) else None,
+                    "api_key": item.get("api_key") if isinstance(item.get("api_key"), str) else "",
+                }
+                fallbacks.append(_redact_fallback_entry(entry, include_secret=include_secret))
+            except ValueError:
+                continue
     result: dict[str, Any] = {
         "configured": bool(api_key and config_payload.get("endpoint")),
         "path": str(path),
@@ -212,6 +305,7 @@ def read_model_config(*, include_secret: bool = False) -> dict[str, Any]:
         "models": config_payload.get("models") if isinstance(config_payload.get("models"), list) else [],
         "api_key_configured": bool(api_key),
         "api_key_preview": mask_api_key(api_key),
+        "fallback_endpoints": fallbacks,
     }
     if include_secret:
         result["api_key"] = api_key

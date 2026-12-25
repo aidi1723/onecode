@@ -174,6 +174,7 @@ class ModelTaskRuntimeContext:
     verifier_specs: tuple[VerifierSpec, ...] | None = None
     require_modification: bool | None = None
     runtime_budget: ModelRuntimeBudget | None = None
+    fallback_providers: tuple[tuple[Any, str], ...] = ()
 
     @classmethod
     def _coerce_positional_and_keyword(

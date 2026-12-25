@@ -40,7 +40,7 @@ def bounded_workspace_manifest(workspace: Path, *, impl_limit: int = 16, test_li
             if path.is_symlink() or not path.is_file():
                 continue
             relative = path.relative_to(workspace).as_posix()
-            if is_any_test_path(relative):
+            if is_any_test_path(relative, workspace=workspace):
                 if not relative.endswith('__init__.py'):
                     tests.append(relative)
             else:

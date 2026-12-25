@@ -117,7 +117,7 @@ and symlink components do not satisfy it.
 
 ## 3. Configuration, Approvals, and Interactive Interfaces
 
-- `onecode config {show,set-model,discover-models}`: View active configuration hierarchies or configure default model endpoints.
+- `onecode config {show,set-model,discover-models}`: View active configuration hierarchies or configure default and ordered fallback model endpoints (`set-model --fallback-endpoint URL --fallback-api-key KEY [--fallback-model MODEL] [--fallback-provider PROVIDER]`, or `--clear-fallbacks`). Stored fallback credentials are redacted in `config show` and public status views.
 - `onecode approvals`: Manage pending human-in-the-loop approval requests.
 - `onecode serve [--host 127.0.0.1] [--port 19080]`: Serve the OneCode Agent OpenAI-compatible HTTP API with `ONECODE_API_TOKEN` authentication (`/` API summary, `/health`, `/v1/models`, `/v1/chat/completions`, defaulting to `agent_mode=terminal`, OpenAI `tools`/`tool_calls` passthrough, standard OpenAI `data:` SSE streaming, `read_task -> read_only`, multi-turn context carryover, title-prompt guard, and stateless `/help`, `/status`, `/runs`, `/inspect`, `/doctor`, `/verifiers`, `/verify`, `/use`, `/phased`, `/readonly`, `/run`, `/resume` controls).
 - `onecode shell` & `onecode shell-status`: Manage external **LibreChat `v0.8.9`** web shell integration (`librechat.onecode.yaml` `version: 1.3.19`, `ENDPOINTS=custom,agents`, `projects`, `toolCallPreviews`, `mcpServers.onecode` stdio server with Chinese descriptions and `notifications/progress` streaming, native Chinese `toolApproval` popup with `allowAlways: false` and MongoDB `checkpointer`, idempotent pre-seeded `OneCode 内核助手` default agent synced on workspace change via `PATCH /api/agents/{id}`, `titleConvo: true` with Simplified Chinese `titlePrompt`, `SCHEDULES_SINGLE_PROCESS=true`, `ONECODE_AGENT_MODE=terminal`, `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, `ONECODE_ROLLBACK_ON_FAILURE=1`, `ONECODE_STREAM_CHAT=1`) when `ONECODE_LIBRECHAT_DIR` or an adjacent checkout is configured. Apply the reproducible 2,685-key Simplified Chinese UI overlay with `python3 scripts/apply_librechat_zh_hans.py --librechat-dir <path>`.
@@ -134,6 +134,7 @@ and symlink components do not satisfy it.
 | `ONECODE_EXECUTION_SCOPE` | Execution scope (`read_only`, `patch_guarded`, `full_terminal`; `onecode shell` defaults to `patch_guarded`, and `read_task` always tightens to `read_only`) |
 | `ONECODE_ROLLBACK_ON_FAILURE` | Set to `1` to automatically roll back modified workspace files on halted/blocked runs (`1` by default in `onecode shell`) |
 | `ONECODE_STREAM_CHAT=1` | Enable native SSE streaming to prevent upstream gateway origin timeouts (e.g. HTTP 524) |
+| `ONECODE_FALLBACK_ENDPOINTS` | Optional JSON array of ordered fallback endpoint objects (`[{"endpoint":"...","api_key":"...","model":"...","provider":"..."}]`); takes precedence over legacy `ONECODE_FALLBACK_ENDPOINT` and stored `fallback_endpoints` |
 | `ONECODE_API_TOKEN` | Bearer token required by `onecode serve` |
 | `ONECODE_RUN_COMMAND_SANDBOX` | Sandbox policy for shell commands (`auto`, `docker`, `host`) |
 | `ONECODE_LIBRECHAT_DIR` | Path override for the LibreChat web shell directory |

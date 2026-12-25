@@ -122,7 +122,7 @@ def capture_candidate(workspace: Path, run: VerificationRun) -> BestCandidate | 
         modes: dict[str, int] = {}
         size = 0
         for relative, digest in hashes.items():
-            if is_any_test_path(relative) or PathGuard.is_control_plane_path(relative):
+            if is_any_test_path(relative, workspace=workspace) or PathGuard.is_control_plane_path(relative):
                 continue
             target = PathGuard.resolve_target(workspace, relative)
             with PathGuard.open_read_target(workspace, relative) as handle:
@@ -145,7 +145,7 @@ def restore_candidate(workspace: Path, best: BestCandidate, owned: dict[str, str
         return {'rolled_back': False, 'reason': 'unowned_workspace_change', 'errors': []}
     for path in changes:
         PathGuard.resolve_target(workspace, path)
-        if is_any_test_path(path) or (path in best.hashes and path not in best.contents):
+        if is_any_test_path(path, workspace=workspace) or (path in best.hashes and path not in best.contents):
             return {'rolled_back': False, 'errors': ['Best-candidate snapshot does not cover changed protected inputs.']}
     snapshot = WorkspaceSnapshot(workspace)
     snapshot._original_contents = {p: best.contents[p] for p in changes if p in best.contents}

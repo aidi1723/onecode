@@ -124,6 +124,7 @@ class OpenAIResponsesProvider:
         self.last_transmitted_temperature: float | None = None
         self.last_wire_dispatch: dict[str, Any] | None = None
         self.output_recovery_active = False
+        self.turn_wire_max_attempts: int | None = None
 
     def request_payload(
         self,
@@ -229,6 +230,7 @@ class OpenAIChatCompletionsProvider:
         self.last_transmitted_temperature: float | None = None
         self.last_wire_dispatch: dict[str, Any] | None = None
         self.output_recovery_active = False
+        self.turn_wire_max_attempts: int | None = None
 
     def request_payload(
         self,
@@ -385,6 +387,34 @@ def _fallback_channel_config() -> tuple[str, str, str | None] | None:
     if endpoint and api_key:
         return endpoint, api_key, model
     return None
+
+def _fallback_channels(primary_endpoint: str) -> list[tuple[str, str, str | None]]:
+    channels: list[tuple[str, str, str | None]] = []
+    seen: set[tuple[str, str | None]] = set()
+    legacy = _fallback_channel_config()
+    if legacy is not None and legacy[0] != primary_endpoint:
+        channels.append(legacy)
+        seen.add((legacy[0], legacy[2]))
+    raw = os.environ.get("ONECODE_FALLBACK_ENDPOINTS", "").strip()
+    if raw:
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if isinstance(parsed, list):
+            for item in parsed:
+                if not isinstance(item, dict):
+                    continue
+                ep = str(item.get("endpoint") or "").strip()
+                key = str(item.get("api_key") or "").strip()
+                model = str(item.get("model") or "").strip() or None
+                if not ep or not key or ep == primary_endpoint:
+                    continue
+                if (ep, model) in seen:
+                    continue
+                seen.add((ep, model))
+                channels.append((ep, key, model))
+    return channels
 
 def _read_streaming_chat_response(response: Any, *, max_bytes: int = MAX_RESPONSE_BYTES,
                                   deadline: float | None = None) -> dict[str, Any]:
@@ -817,13 +847,12 @@ def _post_model_json(
     frozen_wire_bytes: bytes | None = None,
     expected_body_sha256: str | None = None,
     wire_receipt: dict[str, Any] | None = None,
+    max_attempts: int | None = None,
 ) -> dict[str, Any]:
     from onecode.kernel.model_budget import begin_model_turn, model_budget_scope
 
     with model_budget_scope(), begin_model_turn():
-        fallback = None if frozen_wire_bytes is not None else _fallback_channel_config()
-        if fallback is not None and fallback[0] == endpoint:
-            fallback = None
+        fallbacks = [] if frozen_wire_bytes is not None else _fallback_channels(endpoint)
         extra_kwargs: dict[str, Any] = {}
         if frozen_wire_bytes is not None:
             extra_kwargs["frozen_wire_bytes"] = frozen_wire_bytes
@@ -831,40 +860,62 @@ def _post_model_json(
             extra_kwargs["expected_body_sha256"] = expected_body_sha256
         if wire_receipt is not None:
             extra_kwargs["wire_receipt"] = wire_receipt
+        primary_attempts = (
+            max_attempts
+            if isinstance(max_attempts, int) and max_attempts >= 1
+            else (2 if fallbacks else 3)
+        )
         try:
             return _post_model_json_direct(
                 endpoint,
                 api_key,
                 body,
                 timeout_seconds,
-                max_attempts=2 if fallback else 3,
+                max_attempts=primary_attempts,
                 **extra_kwargs,
             )
         except ModelProviderError as exc:
-            if exc.retryable is False or fallback is None:
+            if exc.retryable is False or not fallbacks:
                 raise
-            fb_endpoint, fb_key, fb_model = fallback
-            fallback_body = dict(body)
-            if fb_model and "model" in fallback_body:
-                fallback_body["model"] = fb_model
+            last_error: ModelProviderError = exc
             fb_kwargs: dict[str, Any] = {"wire_receipt": wire_receipt} if wire_receipt is not None else {}
-            return _post_model_json_direct(
-                fb_endpoint,
-                fb_key,
-                fallback_body,
-                timeout_seconds,
-                max_attempts=1,
-                **fb_kwargs,
-            )
+            for fb_endpoint, fb_key, fb_model in fallbacks:
+                fallback_body = dict(body)
+                if fb_model and "model" in fallback_body:
+                    fallback_body["model"] = fb_model
+                try:
+                    return _post_model_json_direct(
+                        fb_endpoint,
+                        fb_key,
+                        fallback_body,
+                        timeout_seconds,
+                        max_attempts=1,
+                        **fb_kwargs,
+                    )
+                except ModelProviderError as fb_exc:
+                    last_error = fb_exc
+                    if fb_exc.retryable is False:
+                        raise
+            raise last_error
 
-def _post_model_json_accepts_frozen() -> bool:
+def _post_model_json_signature() -> inspect.Signature:
     target: Any = _post_model_json
     side_effect = getattr(target, "side_effect", None)
     if callable(side_effect):
         target = side_effect
-    signature = inspect.signature(target)
+    return inspect.signature(target)
+
+def _post_model_json_accepts_frozen() -> bool:
+    signature = _post_model_json_signature()
     return (
         "frozen_wire_bytes" in signature.parameters
+        or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
+    )
+
+def _post_model_json_accepts_max_attempts() -> bool:
+    signature = _post_model_json_signature()
+    return (
+        "max_attempts" in signature.parameters
         or any(param.kind == inspect.Parameter.VAR_KEYWORD for param in signature.parameters.values())
     )
 
@@ -881,14 +932,20 @@ def _invoke_post_model_json(
     try:
         accepts_frozen = _post_model_json_accepts_frozen()
         if accepts_frozen:
+            call_kwargs: dict[str, Any] = {
+                "frozen_wire_bytes": frozen_bytes,
+                "expected_body_sha256": expected_sha,
+                "wire_receipt": receipt,
+            }
+            turn_cap = getattr(owner, "turn_wire_max_attempts", None)
+            if isinstance(turn_cap, int) and turn_cap >= 1 and _post_model_json_accepts_max_attempts():
+                call_kwargs["max_attempts"] = turn_cap
             payload = _post_model_json(
                 request.endpoint,
                 api_key,
                 request.body,
                 request.timeout_seconds,
-                frozen_wire_bytes=frozen_bytes,
-                expected_body_sha256=expected_sha,
-                wire_receipt=receipt,
+                **call_kwargs,
             )
         else:
             if frozen_bytes is not None:

@@ -5,10 +5,15 @@ Phase 2: Surgical Implementation & Verification (Clean context execution).
 """
 from __future__ import annotations
 
+from dataclasses import dataclass
+import hashlib
+import json
 from pathlib import Path
+import re
 from typing import Any, Callable
 
 from onecode.kernel.long_task_experiments import delivered_file_reads, phased_effort_metrics
+from onecode.kernel.path_guard import PathGuard
 from onecode.kernel.path_identity import strip_relative_prefix
 from onecode.kernel.symbol_locator import is_any_test_path
 from onecode.kernel.terminal_loop import (
@@ -30,6 +35,102 @@ from onecode.kernel.model_budget import ModelRuntimeBudget, model_budget_scope
 from functools import wraps
 
 
+@dataclass(frozen=True)
+class PlanMilestone:
+    milestone_id: str
+    title: str
+    target_files: tuple[str, ...]
+    verification_hint: str = ""
+
+
+_MILESTONES_MARKER_RE = re.compile(
+    r"MILESTONES_JSON\s*:?\s*(?:```(?:json)?\s*)?(\{.*?\})(?:\s*```)?",
+    re.DOTALL,
+)
+_FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL)
+_MAX_MILESTONE_HANDOFF_CHARS = 1500
+
+
+def _extract_milestones_json_object(explanation: str) -> dict[str, Any] | None:
+    if not isinstance(explanation, str) or '"milestones"' not in explanation:
+        return None
+    candidates: list[str] = []
+    marker_match = _MILESTONES_MARKER_RE.search(explanation)
+    if marker_match:
+        candidates.append(marker_match.group(1))
+    for match in _FENCED_JSON_RE.finditer(explanation):
+        block = match.group(1)
+        if '"milestones"' in block:
+            candidates.append(block)
+    for raw_json in candidates:
+        try:
+            parsed = json.loads(raw_json)
+        except (json.JSONDecodeError, ValueError):
+            continue
+        if isinstance(parsed, dict) and isinstance(parsed.get("milestones"), list):
+            return parsed
+    return None
+
+
+def extract_plan_milestones(
+    explanation: str,
+    *,
+    workspace: Path | None = None,
+) -> tuple[PlanMilestone, ...]:
+    """Parse 2..4 validated ordered implementation milestones from a Phase 1 plan."""
+    parsed = _extract_milestones_json_object(explanation)
+    if parsed is None:
+        return ()
+    raw_items = parsed.get("milestones")
+    if not isinstance(raw_items, list) or not (2 <= len(raw_items) <= 4):
+        return ()
+    milestones: list[PlanMilestone] = []
+    seen_ids: set[str] = set()
+    for idx, item in enumerate(raw_items, start=1):
+        if not isinstance(item, dict):
+            return ()
+        title = str(item.get("title") or "").strip()
+        if not title or len(title) > 160:
+            return ()
+        raw_id = str(item.get("id") or f"M{idx}").strip()
+        milestone_id = raw_id[:32] if raw_id else f"M{idx}"
+        if milestone_id in seen_ids:
+            milestone_id = f"M{idx}"
+        seen_ids.add(milestone_id)
+        raw_files = item.get("target_files")
+        if not isinstance(raw_files, list) or not (1 <= len(raw_files) <= 6):
+            return ()
+        normalized_files: list[str] = []
+        for entry in raw_files:
+            if not isinstance(entry, str):
+                return ()
+            raw_p = entry.replace("\\", "/").strip()
+            if not raw_p or raw_p.startswith("/"):
+                return ()
+            parts = raw_p.split("/")
+            if any(part == ".." for part in parts):
+                return ()
+            norm = strip_relative_prefix(raw_p)
+            if not norm or norm.startswith("/") or PathGuard.is_control_plane_path(norm):
+                return ()
+            if is_any_test_path(norm, workspace=workspace):
+                return ()
+            if norm not in normalized_files:
+                normalized_files.append(norm)
+        if not normalized_files:
+            return ()
+        hint = str(item.get("verification_hint") or "").strip()[:240]
+        milestones.append(
+            PlanMilestone(
+                milestone_id=milestone_id,
+                title=title,
+                target_files=tuple(normalized_files),
+                verification_hint=hint,
+            )
+        )
+    return tuple(milestones) if 2 <= len(milestones) <= 4 else ()
+
+
 def _format_phase1_task(task: str, plan_turns: int) -> str:
     return (
         f"[PHASE 1: INVESTIGATION & ROOT-CAUSE ANALYSIS (BUDGET: {plan_turns} TURNS)]\n\n"
@@ -43,7 +144,71 @@ def _format_phase1_task(task: str, plan_turns: int) -> str:
         "   - (a) Root cause explanation\n"
         "   - (b) Exact target files and functions to patch\n"
         "   - (c) Specific patch and verification plan\n"
+        "   - (d) If the repair spans 3+ implementation files, include a MILESTONES_JSON fenced JSON block:\n"
+        '     MILESTONES_JSON:\n     ```json\n     {"milestones": [{"id": "M1", "title": "...", "target_files": ["path/a.py"], "verification_hint": "..."}]}\n     ```\n'
+        "     with 2 to 4 ordered milestones covering implementation files only (no test files).\n"
         "Your finish explanation will be distilled and handed over to Phase 2 with a clean context."
+    )
+
+
+def _short_file_sha(workspace: Path, rel_path: str) -> str:
+    try:
+        target = PathGuard.resolve_target(workspace, rel_path)
+        if not target.is_file():
+            return "deleted"
+        return hashlib.sha256(target.read_bytes()).hexdigest()[:8]
+    except (OSError, ValueError):
+        return "unknown"
+
+
+def _build_milestone_handoff(workspace: Path, records: list[dict[str, Any]]) -> str:
+    if not records:
+        return ""
+    lines: list[str] = ["COMPLETED MILESTONES:"]
+    for rec in records:
+        files_desc = ", ".join(
+            f"{rel}@{_short_file_sha(workspace, rel)}" for rel in rec.get("modified_files", [])
+        ) or "no file changes"
+        summary = str(rec.get("summary") or "").strip().replace("\n", " ")[:180]
+        entry = f"- {rec['id']} ({rec['title']}): [{files_desc}]"
+        if summary:
+            entry += f" - {summary}"
+        lines.append(entry)
+    return _bounded_summary_text("\n".join(lines), _MAX_MILESTONE_HANDOFF_CHARS)
+
+
+def _format_milestone_task(
+    task: str,
+    plan_summary: str,
+    milestone: PlanMilestone,
+    index: int,
+    total: int,
+    handoff_ledger: str,
+    *,
+    is_final: bool,
+) -> str:
+    targets = ", ".join(milestone.target_files)
+    verify_line = (
+        "3. Run full tests or reproduction commands to verify all changes resolve the issue without regressions.\n"
+        "4. When verified, submit action_type='finish' immediately to conclude the task."
+        if is_final
+        else (
+            f"3. {milestone.verification_hint or 'Keep changes scoped to this milestone and syntactically valid.'}\n"
+            "4. Submit action_type='finish' as soon as this milestone's edits are in place so the next milestone can proceed."
+        )
+    )
+    ledger_block = f"\n\n{handoff_ledger}\n" if handoff_ledger else "\n"
+    return (
+        f"[PHASE 2 - MILESTONE {index}/{total}: {milestone.title}]\n\n"
+        f"USER TASK:\n{task}\n\n"
+        f"INVESTIGATION FINDINGS & REPAIR PLAN FROM PHASE 1:\n"
+        f"\"\"\"\n{plan_summary}\n\"\"\""
+        f"{ledger_block}\n"
+        f"CURRENT MILESTONE TARGET FILES: [{targets}]\n"
+        "MILESTONE DIRECTIVES:\n"
+        "1. Focus edits on the current milestone target files above; reuse inspected facts from Phase 1 and prior milestones.\n"
+        "2. Do NOT touch or modify test files (tests are strictly immutable across all languages).\n"
+        f"{verify_line}"
     )
 
 
@@ -84,8 +249,11 @@ def _inspected_paths(steps: list[dict[str, Any]]) -> list[str]:
     return list(inspected)
 
 
-def _extract_phase1_inspected_impl_files(steps: list[dict[str, Any]]) -> list[str]:
-    return [path for path in _inspected_paths(steps) if not is_any_test_path(path)]
+def _extract_phase1_inspected_impl_files(
+    steps: list[dict[str, Any]],
+    workspace: Path | None = None,
+) -> list[str]:
+    return [path for path in _inspected_paths(steps) if not is_any_test_path(path, workspace=workspace)]
 
 
 def _bounded_summary_text(text: str, limit: int) -> str:
@@ -117,7 +285,10 @@ def _read_locations(steps: list[dict[str, Any]]) -> dict[str, str]:
     return locations
 
 
-def _extract_plan_summary(phase1_result: dict[str, Any]) -> str:
+def _extract_plan_summary(
+    phase1_result: dict[str, Any],
+    workspace: Path | None = None,
+) -> str:
     """Carry observed facts independently of the model's optional finish narrative."""
     explanation = (phase1_result.get("explanation") or "").strip()
     steps = phase1_result.get("steps") or []
@@ -125,8 +296,8 @@ def _extract_plan_summary(phase1_result: dict[str, Any]) -> str:
         return "Phase 1 completed with no recorded exploration steps."
     paths = _inspected_paths(steps)
     locations = _read_locations(steps)
-    sources = [locations.get(path, path) for path in paths if not is_any_test_path(path)]
-    tests = [locations.get(path, path) for path in paths if is_any_test_path(path)]
+    sources = [locations.get(path, path) for path in paths if not is_any_test_path(path, workspace=workspace)]
+    tests = [locations.get(path, path) for path in paths if is_any_test_path(path, workspace=workspace)]
     symbols: list[str] = []
     commands: list[str] = []
     hypotheses: list[str] = []
@@ -268,7 +439,192 @@ def _assemble_phased_result(
         result_dict["baseline_handoff"] = phase2_result["baseline_handoff"]
     elif "baseline_handoff" in phase1_result:
         result_dict["baseline_handoff"] = phase1_result["baseline_handoff"]
+    for key in ("milestones_total", "milestones_completed", "milestones"):
+        if key in phase2_result:
+            result_dict[key] = phase2_result[key]
     return result_dict
+
+
+def _merge_milestone_results(
+    milestone_results: list[dict[str, Any]],
+    milestone_records: list[dict[str, Any]],
+    total_milestones: int,
+    *,
+    rollback_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    last = milestone_results[-1]
+    combined_steps: list[dict[str, Any]] = []
+    for res in milestone_results:
+        offset = len(combined_steps)
+        for s in res.get("steps", []):
+            step_dict = dict(s)
+            step_dict["turn_index"] = offset + step_dict.get("turn_index", 1)
+            combined_steps.append(step_dict)
+    merged_telemetry: dict[str, dict[str, int]] = {}
+    cmd_modified: list[str] = []
+    net_modified: list[str] = []
+    hard_rollbacks: list[Any] = []
+    for res in milestone_results:
+        merged_telemetry = _merge_phased_rule_telemetry(merged_telemetry, res.get("rule_telemetry"))
+        for path in res.get("command_modified_files", []) or []:
+            if path not in cmd_modified:
+                cmd_modified.append(path)
+        for path in res.get("net_modified_files", []) or []:
+            if path not in net_modified:
+                net_modified.append(path)
+        hard_rollbacks.extend(res.get("hard_gate_rollbacks", []) or [])
+    merged = dict(last)
+    merged.update({
+        "steps": combined_steps,
+        "turns_completed": len(combined_steps),
+        "approved_actions_count": sum(int(r.get("approved_actions_count", 0)) for r in milestone_results),
+        "blocked_approvals_count": sum(int(r.get("blocked_approvals_count", 0)) for r in milestone_results),
+        "provider_retries": sum(int(r.get("provider_retries", 0)) for r in milestone_results),
+        "sandbox_denied": any(bool(r.get("sandbox_denied", False)) for r in milestone_results),
+        "command_modified_files": cmd_modified,
+        "rule_telemetry": merged_telemetry,
+        "milestones_total": total_milestones,
+        "milestones_completed": sum(1 for r in milestone_records if r.get("status") == "completed"),
+        "milestones": milestone_records,
+    })
+    if net_modified or any("net_modified_files" in r for r in milestone_results):
+        merged["net_modified_files"] = net_modified
+    if hard_rollbacks:
+        merged["hard_gate_rollbacks"] = hard_rollbacks
+    if rollback_info is not None:
+        merged["rollback"] = rollback_info
+    return merged
+
+
+def _run_milestone_phase2(
+    *,
+    task: str,
+    plan_summary: str,
+    milestones: tuple[PlanMilestone, ...],
+    workspace: Path,
+    provider: Any,
+    remaining_turns: int,
+    phase1_step_count: int,
+    phase1_inspected: list[str],
+    require_modification: bool | None,
+    approval_mode: str,
+    execution_approval: Callable[[TerminalAction], bool] | None,
+    auto_approved_for_eval: bool,
+    on_step: Callable[[TerminalStep], None] | None,
+    execution_scope: str,
+    rollback_on_failure: bool,
+    snapshot: WorkspaceSnapshot | None,
+    verifier_spec: VerifierSpec | None,
+    verifier_specs: tuple[VerifierSpec, ...] | None,
+    sandbox_config: Any | None,
+    test_command_policy: TestCommandPolicyState,
+    output_recovery_state: OutputRecoveryState,
+    runtime_budget: ModelRuntimeBudget | None,
+) -> dict[str, Any]:
+    active_snapshot = (
+        snapshot
+        if snapshot is not None
+        else (WorkspaceSnapshot(workspace) if rollback_on_failure else None)
+    )
+    turns_left = remaining_turns
+    step_offset = phase1_step_count
+    milestone_results: list[dict[str, Any]] = []
+    milestone_records: list[dict[str, Any]] = []
+    total = len(milestones)
+    idx = 0
+    while idx < total and turns_left > 0:
+        milestone = milestones[idx]
+        remaining_count = total - idx
+        is_final = remaining_count == 1
+        slice_turns = (
+            turns_left
+            if is_final
+            else max(2, min(turns_left - 2 * (remaining_count - 1), turns_left // remaining_count))
+        )
+        handoff_ledger = _build_milestone_handoff(workspace, milestone_records)
+        ms_task = _format_milestone_task(
+            task, plan_summary, milestone, idx + 1, total, handoff_ledger, is_final=is_final,
+        )
+        current_offset = step_offset
+
+        def _ms_on_step(step: TerminalStep, _offset: int = current_offset) -> None:
+            if on_step is not None:
+                on_step(TerminalStep(
+                    turn_index=_offset + step.turn_index,
+                    action=step.action,
+                    observation=step.observation,
+                    state_code=step.state_code,
+                    timestamp_ns=step.timestamp_ns,
+                    evidence=step.evidence,
+                ))
+
+        ms_result = run_terminal_session(
+            ms_task,
+            workspace,
+            provider,
+            max_turns=slice_turns,
+            require_modification=require_modification if is_final else False,
+            approval_mode=approval_mode,
+            execution_approval=execution_approval,
+            auto_approved_for_eval=auto_approved_for_eval,
+            on_step=_ms_on_step,
+            execution_scope=execution_scope,
+            rollback_on_failure=False,
+            snapshot=active_snapshot,
+            phase1_inspected_files=phase1_inspected,
+            verifier_spec=verifier_spec if is_final else None,
+            verifier_specs=verifier_specs if is_final else None,
+            sandbox_config=sandbox_config,
+            test_command_policy=test_command_policy,
+            output_recovery_state=output_recovery_state,
+            allow_budget_extension=False,
+            runtime_budget=runtime_budget,
+        )
+        ms_steps = list(ms_result.get("steps", []))
+        turns_used = len(ms_steps)
+        turns_left = max(0, turns_left - turns_used)
+        step_offset += turns_used
+        modified = list(ms_result.get("net_modified_files") or ms_result.get("command_modified_files") or [])
+        milestone_results.append(ms_result)
+        milestone_records.append({
+            "id": milestone.milestone_id,
+            "title": milestone.title,
+            "target_files": list(milestone.target_files),
+            "status": ms_result.get("status", "halted"),
+            "reason": ms_result.get("reason", ""),
+            "turns_used": turns_used,
+            "modified_files": modified,
+            "summary": str(ms_result.get("explanation") or ms_result.get("reason") or "")[:240],
+        })
+        if is_final:
+            break
+        ms_status = ms_result.get("status")
+        ms_reason = ms_result.get("reason", "")
+        if ms_status != "completed" and ms_reason != "turn_limit_exhausted":
+            break
+        if ms_status != "completed" and ms_reason == "turn_limit_exhausted" and not modified and turns_left >= 2:
+            # Zero-progress intermediate exhaustion: collapse current and remaining milestones into one final pass.
+            remaining_titles = " / ".join(m.title for m in milestones[idx:])
+            remaining_targets: list[str] = []
+            for m in milestones[idx:]:
+                for f in m.target_files:
+                    if f not in remaining_targets:
+                        remaining_targets.append(f)
+            collapsed = PlanMilestone(
+                milestone_id=f"{milestones[idx + 1].milestone_id}-final",
+                title=remaining_titles[:160],
+                target_files=tuple(remaining_targets[:12]),
+                verification_hint=milestones[-1].verification_hint,
+            )
+            milestones = (*milestones[: idx + 1], collapsed)
+            total = len(milestones)
+        idx += 1
+
+    final_status = milestone_results[-1].get("status", "halted")
+    rollback_info: dict[str, Any] | None = None
+    if final_status != "completed" and rollback_on_failure and active_snapshot is not None:
+        rollback_info = active_snapshot.rollback()
+    return _merge_milestone_results(milestone_results, milestone_records, total, rollback_info=rollback_info)
 
 
 def _budgeted_phased_session(function: Any) -> Any:
@@ -277,6 +633,100 @@ def _budgeted_phased_session(function: Any) -> Any:
         with model_budget_scope(kwargs.get('runtime_budget'), default_requests=3 * max(1, kwargs.get('max_turns', 15))):
             return function(*args, **kwargs)
     return wrapped
+
+
+def _run_phase2_dispatch(
+    *,
+    task: str,
+    plan_summary: str,
+    phase1_result: dict[str, Any],
+    p1_steps: list[dict[str, Any]],
+    workspace: Path,
+    provider: Any,
+    remaining_turns: int,
+    require_modification: bool | None,
+    approval_mode: str,
+    execution_approval: Callable[[TerminalAction], bool] | None,
+    auto_approved_for_eval: bool,
+    on_step: Callable[[TerminalStep], None] | None,
+    execution_scope: str,
+    rollback_on_failure: bool,
+    snapshot: WorkspaceSnapshot | None,
+    verifier_spec: VerifierSpec | None,
+    verifier_specs: tuple[VerifierSpec, ...] | None,
+    sandbox_config: Any | None,
+    test_command_policy: TestCommandPolicyState,
+    output_recovery_state: OutputRecoveryState,
+    runtime_budget: ModelRuntimeBudget | None,
+) -> dict[str, Any]:
+    phase1_step_count = len(p1_steps)
+    phase1_inspected = _extract_phase1_inspected_impl_files(p1_steps, workspace=workspace)
+    milestones = (
+        extract_plan_milestones(str(phase1_result.get("explanation") or ""), workspace=workspace)
+        if execution_scope != "read_only"
+        else ()
+    )
+    if 2 <= len(milestones) <= 4 and remaining_turns >= 2 * len(milestones):
+        return _run_milestone_phase2(
+            task=task,
+            plan_summary=plan_summary,
+            milestones=milestones,
+            workspace=workspace,
+            provider=provider,
+            remaining_turns=remaining_turns,
+            phase1_step_count=phase1_step_count,
+            phase1_inspected=phase1_inspected,
+            require_modification=require_modification,
+            approval_mode=approval_mode,
+            execution_approval=execution_approval,
+            auto_approved_for_eval=auto_approved_for_eval,
+            on_step=on_step,
+            execution_scope=execution_scope,
+            rollback_on_failure=rollback_on_failure,
+            snapshot=snapshot,
+            verifier_spec=verifier_spec,
+            verifier_specs=verifier_specs,
+            sandbox_config=sandbox_config,
+            test_command_policy=test_command_policy,
+            output_recovery_state=output_recovery_state,
+            runtime_budget=runtime_budget,
+        )
+
+    phase2_task = _format_phase2_task(task, plan_summary)
+
+    def phase2_on_step(step: TerminalStep) -> None:
+        if on_step is not None:
+            on_step(TerminalStep(
+                turn_index=phase1_step_count + step.turn_index,
+                action=step.action,
+                observation=step.observation,
+                state_code=step.state_code,
+                timestamp_ns=step.timestamp_ns,
+                evidence=step.evidence,
+            ))
+
+    return run_terminal_session(
+        phase2_task,
+        workspace,
+        provider,
+        max_turns=remaining_turns,
+        require_modification=require_modification,
+        approval_mode=approval_mode,
+        execution_approval=execution_approval,
+        auto_approved_for_eval=auto_approved_for_eval,
+        on_step=phase2_on_step,
+        execution_scope=execution_scope,
+        rollback_on_failure=rollback_on_failure,
+        snapshot=snapshot,
+        phase1_inspected_files=phase1_inspected,
+        verifier_spec=verifier_spec,
+        verifier_specs=verifier_specs,
+        sandbox_config=sandbox_config,
+        test_command_policy=test_command_policy,
+        output_recovery_state=output_recovery_state,
+        allow_budget_extension=False,
+        runtime_budget=runtime_budget,
+    )
 
 
 @_budgeted_phased_session
@@ -372,52 +822,35 @@ def run_phased_terminal_session(
     if phase1_result.get('status') != 'completed' and p1_reason != 'turn_limit_exhausted':
         return phase1_result
 
-    plan_summary = _extract_plan_summary(phase1_result)
+    plan_summary = _extract_plan_summary(phase1_result, workspace=workspace)
     p1_steps = list(phase1_result.get("steps", []))
-    phase1_step_count = len(p1_steps)
-    remaining_turns = effective_max_turns - phase1_step_count
-
+    remaining_turns = effective_max_turns - len(p1_steps)
     if remaining_turns < 1:
         return phase1_result
 
-    phase1_inspected = _extract_phase1_inspected_impl_files(p1_steps)
-    phase2_task = _format_phase2_task(task, plan_summary)
-
-    def phase2_on_step(step: TerminalStep) -> None:
-        if on_step is not None:
-            offset_step = TerminalStep(
-                turn_index=phase1_step_count + step.turn_index,
-                action=step.action,
-                observation=step.observation,
-                state_code=step.state_code,
-                timestamp_ns=step.timestamp_ns,
-                evidence=step.evidence,
-            )
-            on_step(offset_step)
-
-    phase2_result = run_terminal_session(
-        phase2_task,
-        workspace,
-        provider,
-        max_turns=remaining_turns,
+    phase2_result = _run_phase2_dispatch(
+        task=task,
+        plan_summary=plan_summary,
+        phase1_result=phase1_result,
+        p1_steps=p1_steps,
+        workspace=workspace,
+        provider=provider,
+        remaining_turns=remaining_turns,
         require_modification=require_modification,
         approval_mode=approval_mode,
         execution_approval=execution_approval,
         auto_approved_for_eval=auto_approved_for_eval,
-        on_step=phase2_on_step,
+        on_step=on_step,
         execution_scope=execution_scope,
         rollback_on_failure=rollback_on_failure,
         snapshot=snapshot,
-        phase1_inspected_files=phase1_inspected,
         verifier_spec=verifier_spec,
         verifier_specs=verifier_specs,
         sandbox_config=sandbox_config,
         test_command_policy=test_command_policy,
         output_recovery_state=output_recovery_state,
-        allow_budget_extension=False,
         runtime_budget=runtime_budget,
     )
-
     return _assemble_phased_result(
         p1_steps=p1_steps,
         phase1_result=phase1_result,

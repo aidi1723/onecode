@@ -69,7 +69,7 @@ def count_test_contracts(workspace: Path, *, file_limit: int = 64) -> int:
         if not candidate.is_file():
             continue
         relative = candidate.relative_to(workspace)
-        if _IGNORED_SCAN_DIRS.intersection(relative.parts) or not is_any_test_path(relative.as_posix()):
+        if _IGNORED_SCAN_DIRS.intersection(relative.parts) or not is_any_test_path(relative.as_posix(), workspace=workspace):
             continue
         seen += 1
         try:

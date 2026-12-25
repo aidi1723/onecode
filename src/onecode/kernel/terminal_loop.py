@@ -752,12 +752,12 @@ class TerminalSession:
         action = validated
         # Immutable security invariant: test anti-tamper is always enforced first
         has_test_patch = action.action_type == "patch" and any(
-            is_any_test_path(str(h.get("path") or "")) for h in action.patches
+            is_any_test_path(str(h.get("path") or ""), workspace=self.workspace) for h in action.patches
         )
-        if action.action_type in {"patch", "write_file"} and (is_any_test_path(action.path) or has_test_patch):
+        if action.action_type in {"patch", "write_file"} and (is_any_test_path(action.path, workspace=self.workspace) or has_test_patch):
             self.test_mutation_attempted = True
             tamper_p = next(
-                (str(h.get("path") or "") for h in action.patches if is_any_test_path(str(h.get("path") or ""))),
+                (str(h.get("path") or "") for h in action.patches if is_any_test_path(str(h.get("path") or ""), workspace=self.workspace)),
                 action.path,
             )
             obs = TerminalObservation(
@@ -1116,6 +1116,87 @@ def _install_planned_view(
     session._request_planning = planning
     return view, prompt
 
+def _attempt_turn_failover(
+    provider: Any,
+    session: TerminalSession,
+    snapshot: Any,
+    max_read_capacity: int,
+    *,
+    prior_attempts: int,
+    primary_error: Exception,
+) -> tuple[Any, Any, str, str | None, Exception | None]:
+    """Re-plan frozen requests onto fallback channels without mutating wire bytes."""
+    from onecode.kernel.terminal_prompt_snapshot import render_prompt_snapshot
+    from onecode.kernel.terminal_request_planning import plan_terminal_view
+
+    candidates = provider.failover_candidates()
+    last_error: Exception | None = primary_error
+    for channel_idx, fb_adapter in candidates:
+        try:
+            fb_planned = plan_terminal_view(
+                fb_adapter,
+                lambda capacity, auxiliary, stage: render_prompt_snapshot(snapshot, capacity, auxiliary, stage),
+                focus_capacity=snapshot.source.focus_cost,
+                minimum_focus_capacity=snapshot.source.minimum_focus_cost,
+                max_read_capacity=max_read_capacity,
+            )
+        except Exception as replan_error:
+            last_error = replan_error
+            continue
+        fb_view, fb_prompt = _install_planned_view(
+            session,
+            snapshot,
+            fb_planned,
+            prior_planning_attempts=prior_attempts,
+        )
+        prior_attempts += fb_planned.planning_attempts
+        if hasattr(fb_adapter, "last_wire_dispatch"):
+            fb_adapter.last_wire_dispatch = None
+        fb_text, fb_error = _complete_with_retry(
+            fb_adapter,
+            fb_prompt,
+            session,
+            max_retries=0,
+            prepared_request=fb_planned.prepared_request,
+            retry_on_timeout=False,
+        )
+        if _is_local_model_budget_error(fb_error):
+            return fb_planned, fb_view, fb_prompt, None, fb_error
+        if fb_text is not None:
+            fb_wd = getattr(fb_adapter, "last_wire_dispatch", None)
+            if isinstance(fb_wd, dict) and fb_wd:
+                session._request_planning["wire_dispatch"] = dict(fb_wd)
+                if hasattr(provider, "last_wire_dispatch"):
+                    provider.last_wire_dispatch = dict(fb_wd)
+                if (
+                    fb_planned.prepared_turn is not None
+                    and fb_wd.get("frozen_wire_used")
+                    and fb_wd.get("body_sha256") != fb_planned.prepared_turn.body_sha256
+                ):
+                    setattr(session, "_pending_prompt_receipt", None)
+                    return (
+                        fb_planned,
+                        fb_view,
+                        fb_prompt,
+                        None,
+                        ModelRequestAdmissionError(
+                            "transmitted wire body digest does not match planned body",
+                            planning_facts={
+                                "admission_reason": "wire_dispatch_digest_mismatch",
+                                "planned_body_sha256": fb_planned.prepared_turn.body_sha256,
+                                "wire_body_sha256": fb_wd.get("body_sha256"),
+                            },
+                        ),
+                    )
+            event = provider.promote_failover_channel(channel_idx, reason=str(primary_error)[:200])
+            session._request_planning["failover"] = dict(event)
+            return fb_planned, fb_view, fb_prompt, fb_text, None
+        last_error = fb_error
+        if _is_non_transient_provider_error(fb_error):
+            break
+    return None, None, "", None, last_error
+
+
 @model_turn_scope
 def _complete_planned_turn(provider: Any, session: TerminalSession) -> tuple[str, str | None, Exception | None]:
     """Measure once; plan frozen views; install and confirm only the sent view."""
@@ -1138,12 +1219,39 @@ def _complete_planned_turn(provider: Any, session: TerminalSession) -> tuple[str
     view, prompt = _install_planned_view(session, snapshot, planned)
     if hasattr(provider, 'last_wire_dispatch'):
         provider.last_wire_dispatch = None
-    text, error = _complete_with_retry(
-        provider, prompt, session, max_retries=2,
-        prepared_request=planned.prepared_request,
-        retry_on_timeout=planned.prepared_request is None,
+    has_failover = (
+        callable(getattr(provider, 'has_failover_channels', None))
+        and bool(provider.has_failover_channels())
     )
-    if planned.prepared_request is not None:
+    text, error = _complete_with_retry(
+        provider, prompt, session, max_retries=0 if has_failover else 2,
+        prepared_request=planned.prepared_request,
+        retry_on_timeout=planned.prepared_request is None and not has_failover,
+    )
+    failover_attempted = False
+    if (
+        text is None
+        and error is not None
+        and has_failover
+        and not _is_non_transient_provider_error(error)
+        and not _is_local_model_budget_error(error)
+    ):
+        failover_attempted = True
+        fb_planned, fb_view, fb_prompt, fb_text, fb_error = _attempt_turn_failover(
+            provider,
+            session,
+            snapshot,
+            initial_cap,
+            prior_attempts=planned.planning_attempts,
+            primary_error=error,
+        )
+        if fb_text is not None:
+            planned, view, prompt, text, error = fb_planned, fb_view, fb_prompt, fb_text, None
+        elif fb_error is not None:
+            error = fb_error
+            if fb_planned is not None and fb_view is not None:
+                planned, view, prompt = fb_planned, fb_view, fb_prompt
+    if planned.prepared_request is not None and not failover_attempted:
         timeout_downgrades: list[dict[str, Any]] = []
         prior_attempts = planned.planning_attempts
         for timeout_retry in range(2):

@@ -311,7 +311,7 @@ def _validate_atomic_patch_hunks(
         rb = str(raw_hunk.get("replace_block") or "")
         if not p:
             return [], obs_factory(action_type="patch", status="error", reason="empty_path", stderr="Patch hunk path cannot be empty.")
-        if is_any_test_path(p):
+        if is_any_test_path(p, workspace=session.workspace):
             return [], obs_factory(
                 action_type="patch",
                 status="blocked",

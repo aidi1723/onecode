@@ -28,7 +28,7 @@ def iter_protected_test_paths(workspace: Path, *, max_entries: int = 20000) -> I
                     raise ValueError('protected test directory is a symbolic link')
         for name in sorted(files):
             path = base / name
-            if is_any_test_path(path.relative_to(workspace).as_posix()):
+            if is_any_test_path(path.relative_to(workspace).as_posix(), workspace=workspace):
                 yield path
 
 

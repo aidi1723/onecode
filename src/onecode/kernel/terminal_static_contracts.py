@@ -129,7 +129,7 @@ def _find_delegated_callees(index: WorkspaceSymbolIndex, sym_def: SymbolDef) -> 
             if (
                 not tfp
                 or tfp == strip_relative_prefix(sym_def.file_path)
-                or is_any_test_path(tfp)
+                or is_any_test_path(tfp, workspace=index.workspace)
                 or _is_non_definition_init(index, tfp)
                 or _is_type_only_module(index, tfp)
                 or target.kind not in {"function", "async_function", "method"}
@@ -362,7 +362,7 @@ def _scan_implicit_coupling_peers(
             or pf == norm_mod
             or pf in mod_set
             or pf in peers
-            or is_any_test_path(pf)
+            or is_any_test_path(pf, workspace=session.workspace)
             or _is_non_definition_init(index, pf)
         ):
             continue
@@ -381,7 +381,7 @@ def _scan_implicit_coupling_peers(
 def _compute_cross_module_conduction(session: Any, modified_path: str) -> str:
     """Identify unmodified caller/importer/callee and implicit peer modules linked to ``modified_path``."""
     norm_mod = strip_relative_prefix(modified_path)
-    if not norm_mod or is_any_test_path(norm_mod):
+    if not norm_mod or is_any_test_path(norm_mod, workspace=session.workspace):
         return ""
     index = _ensure_symbol_index(session)
     mod_set = _modified_paths_set(session) | {norm_mod}
@@ -394,7 +394,7 @@ def _compute_cross_module_conduction(session: Any, modified_path: str) -> str:
             not pf
             or pf == norm_mod
             or pf in mod_set
-            or is_any_test_path(pf)
+            or is_any_test_path(pf, workspace=session.workspace)
             or _is_non_definition_init(index, pf)
             or _is_type_only_module(index, pf)
         ):
@@ -415,7 +415,7 @@ def _compute_cross_module_conduction(session: Any, modified_path: str) -> str:
                 _add_peer(target_sym.file_path, target_sym.name, inbound=False)
 
     for other_file, imp_map in index.imports_by_file.items():
-        if other_file == norm_mod or is_any_test_path(other_file) or other_file in mod_set:
+        if other_file == norm_mod or is_any_test_path(other_file, workspace=session.workspace) or other_file in mod_set:
             continue
         for imp_ref in imp_map.values():
             if index.resolve_import_file(imp_ref, importing_file=other_file) == norm_mod:
@@ -444,7 +444,7 @@ def _collect_test_contracts(session: Any) -> list[dict[str, Any]]:
     """Map workspace test functions to directly referenced implementation targets and coverage status."""
     index = _ensure_symbol_index(session)
     mod_set = _modified_paths_set(session)
-    test_files = sorted(p for p in index.symbols_by_file if is_any_test_path(p))
+    test_files = sorted(p for p in index.symbols_by_file if is_any_test_path(p, workspace=session.workspace))
     # Alphabetical sampling of test files + bare symbol-name matching only produces
     # reliable contracts in small/medium workspaces; in large multi-package repos
     # it surfaces hundreds of unrelated modules as bogus pending targets.

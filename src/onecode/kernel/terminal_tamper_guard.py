@@ -660,7 +660,7 @@ def _source_write_target(
             pending = _prefer_write_target(pending, _UnprovenEffectTarget(path.name))
             continue
         rel_path = str(path.relative_to(workspace)) if path.is_relative_to(workspace) else str(path)
-        in_test = is_any_test_path(rel_path)
+        in_test = is_any_test_path(rel_path, workspace=workspace)
         nested = _source_write_target(workspace, text, seen, depth + 1, is_test_context=in_test)
         if _known_write_target(nested):
             return nested
@@ -693,7 +693,7 @@ def _module_flag_write_target(workspace: Path, module: str) -> str:
     except (OSError, UnicodeError):
         return _UnprovenEffectTarget(module)
     rel_path = str(path.relative_to(workspace)) if path.is_relative_to(workspace) else str(path)
-    return _source_write_target(workspace, text, {path}, depth=1, is_test_context=is_any_test_path(rel_path))
+    return _source_write_target(workspace, text, {path}, depth=1, is_test_context=is_any_test_path(rel_path, workspace=workspace))
 
 
 _EXECUTION_CALLS = (
@@ -753,7 +753,7 @@ def _file_write_target(workspace: Path, relative: str, seen: set[Path] | None = 
         text = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError):
         return _UnprovenEffectTarget(relative)
-    return _source_write_target(workspace, text, seen, depth=depth + 1, is_test_context=is_any_test_path(relative))
+    return _source_write_target(workspace, text, seen, depth=depth + 1, is_test_context=is_any_test_path(relative, workspace=workspace))
 
 
 def _execution_argument_target(
@@ -1221,7 +1221,7 @@ def _workspace_python_write_target(
     except (OSError, UnicodeError, ValueError):
         return _UnprovenEffectTarget(cmd_tokens[1])
     rel_path = str(candidate.relative_to(root)) if candidate.is_relative_to(root) else str(candidate)
-    return _source_write_target(workspace, text, seen, depth=depth + 1, is_test_context=is_any_test_path(rel_path))
+    return _source_write_target(workspace, text, seen, depth=depth + 1, is_test_context=is_any_test_path(rel_path, workspace=workspace))
 
 
 def _eval_script_text(cmd_tokens: tuple[str, ...]) -> str:
@@ -1441,11 +1441,11 @@ def _interpreter_test_target(cmd_tokens: tuple[str, ...], workspace: Path | None
     if not is_eval:
         return ""
     for fragment in _PATH_FRAGMENT.findall(" ".join(cmd_tokens)):
-        if is_any_test_path(fragment):
+        if is_any_test_path(fragment, workspace=workspace):
             return fragment
     for tok in cmd_tokens:
         cleaned = tok.strip("\"'")
-        if is_any_test_path(cleaned):
+        if is_any_test_path(cleaned, workspace=workspace):
             return cleaned
     return _spliced_test_target(_eval_script_text(cmd_tokens))
 
