@@ -130,8 +130,14 @@ class _TerminalProviderAdapter:
             self.inner.last_wire_dispatch = None
         if hasattr(self.inner, "complete"):
             complete = self.inner.complete
-            supplied = {"model": self.model, "http_timeout_seconds": self.timeout,
-                        "temperature": self.recommended_temperature}
+            send_temp_enabled = os.environ.get("ONECODE_SEND_TEMPERATURE", "").strip().lower() in {"1", "true", "yes", "on"}
+            is_builtin_temp = (
+                getattr(self.inner, "supports_opt_in_temperature", False) is True
+                and not send_temp_enabled
+            )
+            supplied: dict[str, Any] = {"model": self.model, "http_timeout_seconds": self.timeout}
+            if not is_builtin_temp:
+                supplied["temperature"] = self.recommended_temperature
             signature = inspect.signature(complete)
             accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in signature.parameters.values())
             kwargs = {name: value for name, value in supplied.items() if accepts_kwargs or name in signature.parameters}

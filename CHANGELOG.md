@@ -1,5 +1,28 @@
 # Changelog
 
+## [1.9.0] - 2026-12-25
+
+### Fixed & Hardened
+- **Milestone Orchestration & Directive Alignment (`phased_terminal.py`, `terminal_loop.py`, `terminal_prompt_projection.py`, `terminal_prompt_snapshot.py`)**:
+  - Added `milestone_intermediate` flag so intermediate milestones receive clean handoff directives and skip final-acceptance blocks while preserving test anti-tamper and syntax checks.
+  - Raised automatic milestone activation threshold to `5+` unique target files or `24 KiB+` target code (opt-in override via `ONECODE_ENABLE_MILESTONES=1`).
+  - Fixed `_run_milestone_phase2` to preserve `hard_gate_rollback=rollback_on_failure`, skip subsequent milestones whose targets were already updated, restore protected test files on rollback, and compute authoritative `net_modified_files` against the pre-Phase-2 baseline.
+- **Provider Transport, SSE Errors, Opt-In Temperature & Failover Synergy (`model_provider.py`, `terminal_loop.py`, `web/chat_controls.py`, `web/api_handlers.py`)**:
+  - Detected in-stream SSE `error` payloads, rejected corrupted JSON chunks as retryable `ModelProviderError`, and caught `UnicodeDecodeError` before `ValueError` so truncated UTF-8 streams retry cleanly instead of failing as size overflows.
+  - Added opt-in `ONECODE_SEND_TEMPERATURE=1` temperature forwarding on `OpenAIChatCompletionsProvider` and `OpenAIResponsesProvider` (skipping reasoning/fixed-temperature models).
+  - Unified `_fallback_channels()` to include stored `fallback_endpoints`, incremented `provider_retries` on turn failover, and allowed `timeout_downgrades` to run after failover exhaustion.
+  - Hardened `direct_tool_chat_completion` and `direct_chat_completion` with `User-Agent`, transient retry, `fallback_endpoints` failover, upstream SSE `tool_calls` assembly (`ONECODE_STREAM_CHAT=1`), and redacted HTTP `502` errors.
+- **Concurrency Mutex, Recovery Surfaces & Verifier Security Closure (`workspace_lock.py`, `model_loop.py`, `mcp_server.py`, `shell_launcher.py`, `symbol_locator.py`, `verifier.py`)**:
+  - Added reentrant in-process + cross-process `workspace_execution_lock` around `run_model_task` execution and ledger finalization.
+  - Exposed workspace baseline recovery via Web `/recover` (`/recover adopt <reason>`) and 11th MCP tool `onecode_recover_workspace` (gated by LibreChat `toolApproval.ask`).
+  - Excluded `TestCase` subclass definition files from Pillar A exemption while checking `_callTestMethod` overrides and allowing immutable framework `TestCase` subclasses in `UNITTEST_GUARD`.
+- **Atomic Multi-Patch, Sandbox Smoke, CRLF & WAL Segment Chaining (`terminal_batch_actions.py`, `sandbox.py`, `patching.py`, `checkpoint.py`, `wal.py`)**:
+  - Upgraded `_restore_pre_transaction_bytes` to `O_NOFOLLOW` contained writes with preserved file modes, empty-dir cleanup, and surfaced rollback errors.
+  - Switched `run_sandbox_smoke` to nonce-tagged temporary probe files removed in `finally:`; caught `ValueError` in `run_verifier` as `sandbox_config_invalid`.
+  - Normalized multi-line patch insertions to preserve dominant CRLF/LF line endings.
+  - Anchored rotated global WAL segments with `prev_seg` hash chaining so deleting an archived segment fails validation (`global_wal_segment_chain_mismatch`).
+- **Tests**: Added `tests/test_v190_hardening.py` and updated `tests/test_framework_test_support_classification.py`, `tests/test_phased_milestones.py`, `tests/test_mcp_server.py`, and `tests/test_shell_launcher.py`.
+
 ## [1.8.0] - 2026-12-25
 
 ### Added

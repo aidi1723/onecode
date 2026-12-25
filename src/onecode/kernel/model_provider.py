@@ -87,6 +87,20 @@ from onecode.kernel.model_plan_parser import (  # noqa: F401
 
 _SAFE_OPENER = safe_opener()
 
+_FIXED_TEMPERATURE_MODEL_PREFIXES = ("o1", "o3", "o4", "gpt-5", "gpt-6", "deepseek-reasoner")
+
+
+def _resolved_provider_temperature(model: str, temperature: float | None) -> float | None:
+    if temperature is None or isinstance(temperature, bool):
+        return None
+    if os.environ.get("ONECODE_SEND_TEMPERATURE", "").strip().lower() not in {"1", "true", "yes", "on"}:
+        return None
+    lowered = (model or "").strip().lower()
+    if lowered.startswith(_FIXED_TEMPERATURE_MODEL_PREFIXES):
+        return None
+    return round(float(temperature), 4)
+
+
 def _responses_input_message(role: str, text: str) -> dict[str, Any]:
     return {
         "type": "message",
@@ -116,6 +130,7 @@ def _read_provider_output(owner: Any, reader: Any, payload: dict[str, Any], **kw
 class OpenAIResponsesProvider:
     manages_model_budget = True
     supports_request_planning = True
+    supports_opt_in_temperature = True
     def __init__(self, api_key: str, *, endpoint: str = DEFAULT_OPENAI_RESPONSES_URL) -> None:
         if api_key.strip() == "":
             raise MissingModelApiKey("OPENAI_API_KEY is required for model-backed runs")
@@ -183,6 +198,7 @@ class OpenAIResponsesProvider:
         *,
         model: str | None = None,
         http_timeout_seconds: float = 60.0,
+        temperature: float | None = None,
     ) -> PreparedModelRequest:
         resolved_model = model or os.environ.get("ONECODE_MODEL", "deepseek-chat")
         body: dict[str, Any] = {
@@ -192,6 +208,9 @@ class OpenAIResponsesProvider:
         }
         body.update(_responses_prompt_cache())
         body.update(output_control_fields(self.endpoint, resolved_model, responses=True, recovering=self.output_recovery_active))
+        resolved_temp = _resolved_provider_temperature(resolved_model, temperature)
+        if resolved_temp is not None:
+            body["temperature"] = resolved_temp
         return PreparedModelRequest(prompt, self.endpoint, _prepare_transport_body(self.endpoint, body), http_timeout_seconds)
 
     def complete_prepared(self, request: PreparedModelRequest) -> str:
@@ -199,9 +218,16 @@ class OpenAIResponsesProvider:
         note_model_usage(payload)
         return _read_provider_output(self, extract_response_text, payload)
 
-    def complete(self, prompt: str, *, model: str | None = None, http_timeout_seconds: float = 60.0) -> str:
+    def complete(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        http_timeout_seconds: float = 60.0,
+        temperature: float | None = None,
+    ) -> str:
         return self.complete_prepared(self.prepare_complete_request(
-            prompt, model=model, http_timeout_seconds=http_timeout_seconds))
+            prompt, model=model, http_timeout_seconds=http_timeout_seconds, temperature=temperature))
 
 def _chat_thinking_fields() -> dict[str, Any]:
     mode = os.environ.get("ONECODE_CHAT_THINKING", "").strip().casefold()
@@ -215,6 +241,7 @@ def _model_user_agent() -> str:
 class OpenAIChatCompletionsProvider:
     manages_model_budget = True
     supports_request_planning = True
+    supports_opt_in_temperature = True
     def __init__(
         self,
         api_key: str,
@@ -307,6 +334,7 @@ class OpenAIChatCompletionsProvider:
         *,
         model: str | None = None,
         http_timeout_seconds: float = 60.0,
+        temperature: float | None = None,
     ) -> PreparedModelRequest:
         resolved_model = model or os.environ.get("ONECODE_MODEL", "deepseek-chat")
         body: dict[str, Any] = {
@@ -316,6 +344,9 @@ class OpenAIChatCompletionsProvider:
         }
         body.update(_chat_thinking_fields())
         body.update(output_control_fields(self.endpoint, resolved_model, recovering=self.output_recovery_active))
+        resolved_temp = _resolved_provider_temperature(resolved_model, temperature)
+        if resolved_temp is not None:
+            body["temperature"] = resolved_temp
         return PreparedModelRequest(prompt, self.endpoint, _prepare_transport_body(self.endpoint, body), http_timeout_seconds)
 
     def complete_prepared(self, request: PreparedModelRequest) -> str:
@@ -323,9 +354,16 @@ class OpenAIChatCompletionsProvider:
         note_model_usage(payload)
         return _read_provider_output(self, _chat_message_text, payload)
 
-    def complete(self, prompt: str, *, model: str | None = None, http_timeout_seconds: float = 60.0) -> str:
+    def complete(
+        self,
+        prompt: str,
+        *,
+        model: str | None = None,
+        http_timeout_seconds: float = 60.0,
+        temperature: float | None = None,
+    ) -> str:
         return self.complete_prepared(self.prepare_complete_request(
-            prompt, model=model, http_timeout_seconds=http_timeout_seconds))
+            prompt, model=model, http_timeout_seconds=http_timeout_seconds, temperature=temperature))
 
 def complete_model_text(
     *,
@@ -391,10 +429,14 @@ def _fallback_channel_config() -> tuple[str, str, str | None] | None:
 def _fallback_channels(primary_endpoint: str) -> list[tuple[str, str, str | None]]:
     channels: list[tuple[str, str, str | None]] = []
     seen: set[tuple[str, str | None]] = set()
+    def _append_entry(ep: str, key: str, model: str | None) -> None:
+        if not ep or not key or ep == primary_endpoint or (ep, model) in seen:
+            return
+        seen.add((ep, model))
+        channels.append((ep, key, model))
     legacy = _fallback_channel_config()
-    if legacy is not None and legacy[0] != primary_endpoint:
-        channels.append(legacy)
-        seen.add((legacy[0], legacy[2]))
+    if legacy is not None:
+        _append_entry(legacy[0], legacy[1], legacy[2])
     raw = os.environ.get("ONECODE_FALLBACK_ENDPOINTS", "").strip()
     if raw:
         try:
@@ -405,16 +447,49 @@ def _fallback_channels(primary_endpoint: str) -> list[tuple[str, str, str | None
             for item in parsed:
                 if not isinstance(item, dict):
                     continue
-                ep = str(item.get("endpoint") or "").strip()
-                key = str(item.get("api_key") or "").strip()
-                model = str(item.get("model") or "").strip() or None
-                if not ep or not key or ep == primary_endpoint:
+                _append_entry(
+                    str(item.get("endpoint") or "").strip(),
+                    str(item.get("api_key") or "").strip(),
+                    str(item.get("model") or "").strip() or None,
+                )
+    try:
+        from onecode.kernel.model_config import read_model_config
+
+        stored_cfg = read_model_config(include_secret=True)
+        raw_stored = stored_cfg.get("fallback_endpoints")
+        if isinstance(raw_stored, list):
+            for item in raw_stored:
+                if not isinstance(item, dict):
                     continue
-                if (ep, model) in seen:
-                    continue
-                seen.add((ep, model))
-                channels.append((ep, key, model))
+                _append_entry(
+                    str(item.get("endpoint") or "").strip(),
+                    str(item.get("api_key") or "").strip(),
+                    str(item.get("model") or "").strip() or None,
+                )
+    except (OSError, ValueError):
+        pass
     return channels
+
+def _raise_stream_error_payload(err_obj: Any) -> None:
+    if isinstance(err_obj, dict):
+        raw_code = err_obj.get("code") if isinstance(err_obj.get("code"), int) else err_obj.get("status")
+        status_code = raw_code if isinstance(raw_code, int) and not isinstance(raw_code, bool) else None
+        msg = str(err_obj.get("message") or err_obj.get("error") or err_obj)
+    else:
+        status_code = None
+        msg = str(err_obj)
+    if status_code is not None and _is_timeout_http_error(status_code, msg):
+        raise ModelProviderTimeout(
+            f"model stream error: {msg[:200]}",
+            status_code=status_code,
+            retryable=True,
+        )
+    retryable = resumable_model_status(status_code) if status_code is not None else True
+    raise ModelProviderError(
+        f"model stream error: {msg[:200]}",
+        status_code=status_code,
+        retryable=retryable,
+    )
 
 def _read_streaming_chat_response(response: Any, *, max_bytes: int = MAX_RESPONSE_BYTES,
                                   deadline: float | None = None) -> dict[str, Any]:
@@ -424,13 +499,17 @@ def _read_streaming_chat_response(response: Any, *, max_bytes: int = MAX_RESPONS
     received_bytes = 0
     resp_id: str | None = None
     usage_dict: dict[str, Any] | None = None
+    corrupt_chunks = 0
     for raw_line in _bounded_stream_lines(response, max_bytes=max_bytes, deadline=deadline):
         if deadline is not None and time.monotonic() >= deadline:
             raise ModelProviderTimeout("model stream exceeded total deadline")
         received_bytes += len(raw_line)
         if received_bytes > max_bytes:
             raise ModelResourceBudgetExceeded("model stream exceeded maximum response bytes")
-        line = raw_line.decode("utf-8").strip()
+        try:
+            line = raw_line.decode("utf-8").strip()
+        except UnicodeDecodeError as exc:
+            raise ModelProviderError("model stream contained invalid UTF-8 bytes", retryable=True) from exc
         if not line or not line.startswith("data: "):
             continue
         data_str = line[6:]
@@ -438,22 +517,33 @@ def _read_streaming_chat_response(response: Any, *, max_bytes: int = MAX_RESPONS
             break
         try:
             chunk = json.loads(data_str)
-            if not resp_id and chunk.get("id"):
-                resp_id = chunk.get("id")
-            if isinstance(chunk.get("usage"), dict):
-                usage_dict = chunk["usage"]
-            choices = chunk.get("choices", [])
-            if choices:
-                delta = choices[0].get("delta", {})
-                if delta.get("content"):
-                    content_parts.append(delta["content"])
-                if delta.get("reasoning_content"):
-                    reasoning_parts.append(delta["reasoning_content"])
-                reason = choices[0].get("finish_reason")
-                if isinstance(reason, str) and reason.strip():
-                    finish_reason = reason
         except json.JSONDecodeError:
-            pass
+            corrupt_chunks += 1
+            continue
+        if not isinstance(chunk, dict):
+            corrupt_chunks += 1
+            continue
+        if chunk.get("error"):
+            _raise_stream_error_payload(chunk["error"])
+        if not resp_id and chunk.get("id"):
+            resp_id = chunk.get("id")
+        if isinstance(chunk.get("usage"), dict):
+            usage_dict = chunk["usage"]
+        choices = chunk.get("choices", [])
+        if choices:
+            delta = choices[0].get("delta", {})
+            if delta.get("content"):
+                content_parts.append(delta["content"])
+            if delta.get("reasoning_content"):
+                reasoning_parts.append(delta["reasoning_content"])
+            reason = choices[0].get("finish_reason")
+            if isinstance(reason, str) and reason.strip():
+                finish_reason = reason
+    if corrupt_chunks > 0:
+        raise ModelProviderError(
+            f"model stream contained {corrupt_chunks} corrupted JSON chunk(s)",
+            retryable=True,
+        )
     usage_estimated = not usage_dict
     if not usage_dict:
         total_chars = sum(len(p) for p in content_parts) + sum(len(p) for p in reasoning_parts)
@@ -813,6 +903,15 @@ def _post_model_json_direct(
                 retryable=False if blocked else None,
                 budget_state=budget_state,
             ) from exc
+        except UnicodeDecodeError as exc:
+            budget_state, blocked = _failed_model_request_state(budget)
+            should_retry, budget_state, blocked = _retry_backoff_or_block(budget, attempt, max_attempts, budget_state, blocked)
+            if should_retry:
+                continue
+            if wire_receipt is not None:
+                wire_receipt["status"] = "failed"
+            raise ModelProviderError("model response contained invalid UTF-8 bytes",
+                                     retryable=not blocked, budget_state=budget_state) from exc
         except ValueError as exc:
             budget_state, _ = _failed_model_request_state(budget)
             if wire_receipt is not None:

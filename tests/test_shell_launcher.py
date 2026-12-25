@@ -757,7 +757,7 @@ class ShellLauncherCliTests(unittest.TestCase):
             if method == "POST" and url.endswith("/api/agents"):
                 assert body is not None
                 self.assertEqual(body["name"], DEFAULT_ONECODE_AGENT_NAME)
-                self.assertEqual(len(body["tools"]), 10)
+                self.assertEqual(len(body["tools"]), 11)
                 return {"id": "agent_default_1"}
             raise AssertionError((method, url))
 
@@ -815,7 +815,7 @@ class ShellLauncherCliTests(unittest.TestCase):
         self.assertEqual([m for m, _ in calls], ["POST", "GET", "PATCH"])
         self.assertEqual(len(patched_bodies), 1)
         self.assertIn(str(new_config.workspace_root), str(patched_bodies[0]["instructions"]))
-        self.assertEqual(len(patched_bodies[0]["tools"]), 10)  # type: ignore[arg-type]
+        self.assertEqual(len(patched_bodies[0]["tools"]), 11)  # type: ignore[arg-type]
 
     def test_apply_librechat_zh_hans_overlay_script(self):
         import json

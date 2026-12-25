@@ -122,28 +122,34 @@ def run_model_task(
     **kwargs: Any,
 ) -> dict[str, Any]:
     from onecode.kernel.model_provider import begin_model_usage, finish_model_usage
+    from onecode.kernel.workspace_lock import workspace_execution_lock
 
     request = ModelTaskRequest.from_call(task, workspace, *legacy_args, **kwargs)
     from onecode.kernel.model_budget import model_budget_scope
+    effective_scope = (request.execution_scope or os.environ.get("ONECODE_EXECUTION_SCOPE") or "full_terminal").strip().lower()
     bucket: list[str] = []
     token = _KERNEL_WARNINGS.set(bucket)
-    usage_token = begin_model_usage()
+    usage_token: Any = begin_model_usage()
     try:
-        with model_budget_scope(request.runtime_budget, default_requests=3 * (request.max_turns or 40)) as budget:
-            result = _execute_model_task(request)
-            result["model_budget"] = budget.snapshot()
-    finally:
-        usage = finish_model_usage(usage_token)
-        _KERNEL_WARNINGS.reset(token)
-    if isinstance(result, dict):
-        result["model_usage"] = usage
-        if result.get("run_id") and (result.get("evidence_mode") == "wal" or result.get("ledger_path")):
-            from onecode.kernel.run_inspection import write_result_ledger
+        with workspace_execution_lock(request.workspace, read_only=(effective_scope == "read_only")):
+            with model_budget_scope(request.runtime_budget, default_requests=3 * (request.max_turns or 40)) as budget:
+                result = _execute_model_task(request)
+                result["model_budget"] = budget.snapshot()
+            usage = finish_model_usage(usage_token)
+            usage_token = None
+            if isinstance(result, dict):
+                result["model_usage"] = usage
+                if result.get("run_id") and (result.get("evidence_mode") == "wal" or result.get("ledger_path")):
+                    from onecode.kernel.run_inspection import write_result_ledger
 
-            # An earlier finalization failure is an unresolved persistence event.
-            # Do not silently retry it through a different writer while attaching usage.
-            if result.get('wal_write_status') != 'failed':
-                write_result_ledger(request.workspace, result)
+                    # An earlier finalization failure is an unresolved persistence event.
+                    # Do not silently retry it through a different writer while attaching usage.
+                    if result.get('wal_write_status') != 'failed':
+                        write_result_ledger(request.workspace, result)
+    finally:
+        if usage_token is not None:
+            usage = finish_model_usage(usage_token)
+        _KERNEL_WARNINGS.reset(token)
     return public_state_record(public_terminal_result(_merge_kernel_warnings(result, bucket)))
 
 

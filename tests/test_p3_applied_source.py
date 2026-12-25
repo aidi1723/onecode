@@ -74,10 +74,10 @@ class AppliedSourceTests(unittest.TestCase):
         (self.root / 'app.py').write_bytes(b'FIRST = 1\r\nSECOND = 2\r\n')
         observation = self.patch(session)
         source = getattr(observation, 'applied_sources', ())[0]
-        self.assertEqual((self.root / 'app.py').read_bytes(), b'FIRST = 3\nSECOND = 2\n')
-        self.assertEqual(source.rows, ((1, 'FIRST = 3'), (2, 'SECOND = 2')))
+        self.assertEqual((self.root / 'app.py').read_bytes(), b'FIRST = 3\r\nSECOND = 2\r\n')
+        self.assertEqual(source.rows, ((1, 'FIRST = 3'),))
         observation = session.execute_action(TerminalAction('write_file', path='app.py', content='FIRST = 3\nSECOND = 2'))
-        self.assertEqual(observation.applied_sources[0].rows, ((2, 'SECOND = 2'),))
+        self.assertEqual(observation.applied_sources[0].rows, ((1, 'FIRST = 3'), (2, 'SECOND = 2')))
 
     def test_deletion_empty_and_oversized_line_never_invent_neighbor_rows(self):
         session = self.session()

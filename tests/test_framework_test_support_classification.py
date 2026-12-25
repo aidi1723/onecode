@@ -21,8 +21,12 @@ def _create_django_like_workspace(root: Path) -> Path:
         "VALUE = 1\n\ndef get_value() -> int:\n    return VALUE\n",
         encoding="utf-8",
     )
+    (root / "django" / "test" / "utils.py").write_text(
+        "def helper_label(value: int) -> str:\n    return f'label-{value}'\n",
+        encoding="utf-8",
+    )
     (root / "django" / "test" / "testcases.py").write_text(
-        "class SimpleTestCase:\n    pass\n",
+        "import unittest\n\nclass SimpleTestCase(unittest.TestCase):\n    pass\n",
         encoding="utf-8",
     )
     return root
@@ -37,7 +41,8 @@ class FrameworkTestSupportClassificationTests(unittest.TestCase):
             self.assertTrue(is_any_test_path("django/test/signals.py"))
             self.assertFalse(is_any_test_path("django/test/signals.py", workspace=ws))
             self.assertFalse(is_any_test_path("./django/test/signals.py", workspace=ws))
-            self.assertFalse(is_any_test_path("django/test/testcases.py", workspace=ws))
+            self.assertFalse(is_any_test_path("django/test/utils.py", workspace=ws))
+            self.assertTrue(is_any_test_path("django/test/testcases.py", workspace=ws))
 
     def test_src_layout_framework_support_module(self) -> None:
         import tempfile

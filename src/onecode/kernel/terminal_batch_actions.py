@@ -4,6 +4,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import replace
 import hashlib
+import os
 from typing import Any
 
 from onecode.kernel.path_guard import PathGuard, PathGuardError
@@ -350,19 +351,44 @@ def _validate_atomic_patch_hunks(
     return normalized, None
 
 
-def _restore_pre_transaction_bytes(session: Any, pre_bytes: dict[str, bytes | None]) -> None:
+def _restore_pre_transaction_bytes(
+    session: Any,
+    pre_bytes: dict[str, bytes | None],
+    pre_modes: dict[str, int] | None = None,
+    created_dirs: set[str] | None = None,
+) -> list[str]:
+    from onecode.kernel.workspace_snapshot import (
+        _contained_parent,
+        _remove_at,
+        _safe_write_contained_file,
+    )
+
+    root = session.workspace.resolve()
+    errors: list[str] = []
     for rel, raw in pre_bytes.items():
-        target = session.workspace / rel
         try:
             if raw is None:
-                if target.is_file() or target.is_symlink():
-                    target.unlink()
+                with _contained_parent(root, rel) as (parent, name):
+                    _remove_at(parent, name)
+                for snap in (getattr(session, "snapshot", None), getattr(session, "_gate_snapshot", None)):
+                    if snap is not None and hasattr(snap, "_created_files"):
+                        snap._created_files.discard(rel)
             else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(raw)
-        except OSError:
-            pass
+                mode = (pre_modes or {}).get(rel, 0o644)
+                _safe_write_contained_file(root, rel, raw, mode=mode)
+        except (OSError, ValueError) as ex:
+            errors.append(f"{rel}: {ex}")
+    if created_dirs:
+        for rel_dir in sorted(created_dirs, key=lambda p: (p.count("/"), p), reverse=True):
+            try:
+                with _contained_parent(root, rel_dir) as (parent, name):
+                    os.rmdir(name, dir_fd=parent)
+            except OSError:
+                continue
     session._last_write_undo.clear()
+    if errors:
+        session._candidate_restore_error = True
+    return errors
 
 
 def _bounded_patch_context(ctx: dict[str, Any], max_chars: int = 700) -> tuple[str, int, int]:
@@ -443,14 +469,25 @@ def execute_atomic_multi_patch(
             return obs_factory(action_type="patch", status="blocked", reason="workspace_escape_denied", stderr=str(ex))
 
     pre_bytes: dict[str, bytes | None] = {}
+    pre_modes: dict[str, int] = {}
+    created_dirs: set[str] = set()
     ordered_rels: list[str] = []
+    root = session.workspace.resolve()
     for h, resolved in zip(hunks, resolved_targets):
         p = h["path"]
-        rel = resolved.relative_to(session.workspace.resolve()).as_posix()
+        rel = resolved.relative_to(root).as_posix()
         if rel not in pre_bytes:
             ordered_rels.append(rel)
             try:
-                raw = resolved.read_bytes() if resolved.is_file() else None
+                if resolved.is_file():
+                    raw = resolved.read_bytes()
+                    pre_modes[rel] = resolved.stat(follow_symlinks=False).st_mode & 0o777
+                else:
+                    raw = None
+                    parent = resolved.parent
+                    while parent != root and not parent.exists():
+                        created_dirs.add(parent.relative_to(root).as_posix())
+                        parent = parent.parent
             except OSError:
                 raw = None
             pre_bytes[rel] = raw
@@ -474,8 +511,9 @@ def execute_atomic_multi_patch(
             if res.get("status") not in {"ok", "completed"}:
                 err_reason = str(res.get("reason") or "patch_failed")
                 extra_detail = format_patch_failure_detail(res)
-                _restore_pre_transaction_bytes(session, pre_bytes)
+                restore_errors = _restore_pre_transaction_bytes(session, pre_bytes, pre_modes, created_dirs)
                 session.repair_read_exemption = p
+                rb_note = f"\nRollback errors: {'; '.join(restore_errors)}" if restore_errors else ""
                 detail_suffix = (
                     "\nDiagnostics below refer to the intermediate file version before rollback. "
                     "Read the restored current file before patching again.\n" + extra_detail
@@ -483,18 +521,19 @@ def execute_atomic_multi_patch(
                 return obs_factory(
                     action_type="patch",
                     status="error",
-                    reason=err_reason,
-                    stderr=f"Atomic multi-patch rolled back at hunk {k + 1}/{len(hunks)} ('{p}'): {err_reason}{detail_suffix}",
+                    reason="read_error" if restore_errors else err_reason,
+                    stderr=f"Atomic multi-patch rolled back at hunk {k + 1}/{len(hunks)} ('{p}'): {err_reason}{rb_note}{detail_suffix}",
                 )
             summaries.append(str(res.get("summary") or f"Patched {p}"))
         except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError) as ex:
-            _restore_pre_transaction_bytes(session, pre_bytes)
+            restore_errors = _restore_pre_transaction_bytes(session, pre_bytes, pre_modes, created_dirs)
             session.repair_read_exemption = p
+            rb_note = f"; rollback errors: {'; '.join(restore_errors)}" if restore_errors else ""
             return obs_factory(
                 action_type="patch",
                 status="error",
-                reason="patch_failed",
-                stderr=f"Atomic multi-patch rolled back at hunk {k + 1}/{len(hunks)} ('{p}'): {ex}",
+                reason="read_error" if restore_errors else "patch_failed",
+                stderr=f"Atomic multi-patch rolled back at hunk {k + 1}/{len(hunks)} ('{p}'): {ex}{rb_note}",
             )
 
     extra_notes: list[str] = []

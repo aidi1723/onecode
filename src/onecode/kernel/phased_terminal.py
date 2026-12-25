@@ -8,6 +8,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
 from typing import Any, Callable
@@ -15,7 +16,10 @@ from typing import Any, Callable
 from onecode.kernel.long_task_experiments import delivered_file_reads, phased_effort_metrics
 from onecode.kernel.path_guard import PathGuard
 from onecode.kernel.path_identity import strip_relative_prefix
+from onecode.kernel.protected_test_snapshot import snapshot_protected_tests
+from onecode.kernel.source_observation import snapshot_source_observations
 from onecode.kernel.symbol_locator import is_any_test_path
+from onecode.kernel.terminal_tamper_guard import _restore_workspace_test_files
 from onecode.kernel.terminal_loop import (
     OutputRecoveryState,
     TerminalAction,
@@ -144,7 +148,7 @@ def _format_phase1_task(task: str, plan_turns: int) -> str:
         "   - (a) Root cause explanation\n"
         "   - (b) Exact target files and functions to patch\n"
         "   - (c) Specific patch and verification plan\n"
-        "   - (d) If the repair spans 3+ implementation files, include a MILESTONES_JSON fenced JSON block:\n"
+        "   - (d) Only if the repair spans 5+ implementation files or large multi-subsystem modules, include a MILESTONES_JSON fenced JSON block:\n"
         '     MILESTONES_JSON:\n     ```json\n     {"milestones": [{"id": "M1", "title": "...", "target_files": ["path/a.py"], "verification_hint": "..."}]}\n     ```\n'
         "     with 2 to 4 ordered milestones covering implementation files only (no test files).\n"
         "Your finish explanation will be distilled and handed over to Phase 2 with a clean context."
@@ -445,11 +449,52 @@ def _assemble_phased_result(
     return result_dict
 
 
+_MILESTONE_AUTO_MIN_FILES = 5
+_MILESTONE_AUTO_MIN_BYTES = 24_000
+
+
+def _should_use_milestones(
+    milestones: tuple[PlanMilestone, ...],
+    workspace: Path,
+    remaining_turns: int,
+) -> bool:
+    if not (2 <= len(milestones) <= 4) or remaining_turns < 2 * len(milestones):
+        return False
+    explicit_env = os.environ.get("ONECODE_ENABLE_MILESTONES", "").strip().lower()
+    if explicit_env in {"0", "false", "no", "off"}:
+        return False
+    if explicit_env in {"1", "true", "yes", "on"}:
+        return True
+    if remaining_turns < 3 * len(milestones):
+        return False
+    unique_files = {rel for ms in milestones for rel in ms.target_files}
+    if len(unique_files) >= _MILESTONE_AUTO_MIN_FILES:
+        return True
+    total_bytes = 0
+    for rel in unique_files:
+        try:
+            target = PathGuard.resolve_target(workspace, rel)
+            if target.is_file():
+                total_bytes += target.stat().st_size
+        except (OSError, ValueError):
+            continue
+    return total_bytes >= _MILESTONE_AUTO_MIN_BYTES
+
+
+def _diff_source_hashes(before: dict[str, str], after: dict[str, str]) -> list[str]:
+    return sorted(
+        rel
+        for rel in (set(before) | set(after))
+        if before.get(rel) != after.get(rel)
+    )
+
+
 def _merge_milestone_results(
     milestone_results: list[dict[str, Any]],
     milestone_records: list[dict[str, Any]],
     total_milestones: int,
     *,
+    authoritative_net_modified: list[str] | None = None,
     rollback_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     last = milestone_results[-1]
@@ -469,10 +514,13 @@ def _merge_milestone_results(
         for path in res.get("command_modified_files", []) or []:
             if path not in cmd_modified:
                 cmd_modified.append(path)
-        for path in res.get("net_modified_files", []) or []:
-            if path not in net_modified:
-                net_modified.append(path)
+        if authoritative_net_modified is None:
+            for path in res.get("net_modified_files", []) or []:
+                if path not in net_modified:
+                    net_modified.append(path)
         hard_rollbacks.extend(res.get("hard_gate_rollbacks", []) or [])
+    if authoritative_net_modified is not None:
+        net_modified = list(authoritative_net_modified)
     merged = dict(last)
     merged.update({
         "steps": combined_steps,
@@ -487,13 +535,41 @@ def _merge_milestone_results(
         "milestones_completed": sum(1 for r in milestone_records if r.get("status") == "completed"),
         "milestones": milestone_records,
     })
-    if net_modified or any("net_modified_files" in r for r in milestone_results):
+    if authoritative_net_modified is not None or net_modified or any("net_modified_files" in r for r in milestone_results):
         merged["net_modified_files"] = net_modified
     if hard_rollbacks:
         merged["hard_gate_rollbacks"] = hard_rollbacks
     if rollback_info is not None:
         merged["rollback"] = rollback_info
     return merged
+
+
+def _skip_covered_milestones(
+    workspace: Path,
+    baseline_source_hashes: dict[str, str],
+    milestones: tuple[PlanMilestone, ...],
+    milestone_records: list[dict[str, Any]],
+    next_idx: int,
+    total: int,
+) -> int:
+    cur_hashes, _ = snapshot_source_observations(workspace)
+    cumulative_modified = set(_diff_source_hashes(baseline_source_hashes, cur_hashes))
+    while next_idx < total - 1 and all(
+        strip_relative_prefix(f) in cumulative_modified for f in milestones[next_idx].target_files
+    ):
+        skipped = milestones[next_idx]
+        milestone_records.append({
+            "id": skipped.milestone_id,
+            "title": skipped.title,
+            "target_files": list(skipped.target_files),
+            "status": "completed",
+            "reason": "covered_by_prior_milestone",
+            "turns_used": 0,
+            "modified_files": [],
+            "summary": "Skipped: all target files were already updated by prior milestone.",
+        })
+        next_idx += 1
+    return next_idx
 
 
 def _run_milestone_phase2(
@@ -526,6 +602,8 @@ def _run_milestone_phase2(
         if snapshot is not None
         else (WorkspaceSnapshot(workspace) if rollback_on_failure else None)
     )
+    baseline_source_hashes, _ = snapshot_source_observations(workspace)
+    initial_test_hashes, initial_test_bytes = snapshot_protected_tests(workspace)
     turns_left = remaining_turns
     step_offset = phase1_step_count
     milestone_results: list[dict[str, Any]] = []
@@ -570,6 +648,7 @@ def _run_milestone_phase2(
             on_step=_ms_on_step,
             execution_scope=execution_scope,
             rollback_on_failure=False,
+            hard_gate_rollback=rollback_on_failure,
             snapshot=active_snapshot,
             phase1_inspected_files=phase1_inspected,
             verifier_spec=verifier_spec if is_final else None,
@@ -579,6 +658,7 @@ def _run_milestone_phase2(
             output_recovery_state=output_recovery_state,
             allow_budget_extension=False,
             runtime_budget=runtime_budget,
+            milestone_intermediate=(not is_final),
         )
         ms_steps = list(ms_result.get("steps", []))
         turns_used = len(ms_steps)
@@ -602,8 +682,13 @@ def _run_milestone_phase2(
         ms_reason = ms_result.get("reason", "")
         if ms_status != "completed" and ms_reason != "turn_limit_exhausted":
             break
+        next_idx = _skip_covered_milestones(
+            workspace, baseline_source_hashes, milestones, milestone_records, idx + 1, total,
+        )
+        if next_idx > idx + 1:
+            idx = next_idx
+            continue
         if ms_status != "completed" and ms_reason == "turn_limit_exhausted" and not modified and turns_left >= 2:
-            # Zero-progress intermediate exhaustion: collapse current and remaining milestones into one final pass.
             remaining_titles = " / ".join(m.title for m in milestones[idx:])
             remaining_targets: list[str] = []
             for m in milestones[idx:]:
@@ -623,8 +708,17 @@ def _run_milestone_phase2(
     final_status = milestone_results[-1].get("status", "halted")
     rollback_info: dict[str, Any] | None = None
     if final_status != "completed" and rollback_on_failure and active_snapshot is not None:
+        _restore_workspace_test_files(workspace, initial_test_bytes, initial_test_hashes)
         rollback_info = active_snapshot.rollback()
-    return _merge_milestone_results(milestone_results, milestone_records, total, rollback_info=rollback_info)
+    final_source_hashes, _ = snapshot_source_observations(workspace)
+    authoritative_net = _diff_source_hashes(baseline_source_hashes, final_source_hashes)
+    return _merge_milestone_results(
+        milestone_results,
+        milestone_records,
+        total,
+        authoritative_net_modified=authoritative_net,
+        rollback_info=rollback_info,
+    )
 
 
 def _budgeted_phased_session(function: Any) -> Any:
@@ -666,7 +760,7 @@ def _run_phase2_dispatch(
         if execution_scope != "read_only"
         else ()
     )
-    if 2 <= len(milestones) <= 4 and remaining_turns >= 2 * len(milestones):
+    if _should_use_milestones(milestones, workspace, remaining_turns):
         return _run_milestone_phase2(
             task=task,
             plan_summary=plan_summary,

@@ -50,7 +50,8 @@ class PatchPreview:
 def apply_patch_preview(workspace_root: Path, intent: PatchIntent) -> PatchPreview:
     target = PathGuard.resolve_target(workspace_root, intent.path)
     try:
-        original = target.read_text(encoding="utf-8")
+        with target.open("r", encoding="utf-8", newline="") as handle:
+            original = handle.read()
     except FileNotFoundError as exc:
         raise PatchRejected("patch_target_not_found") from exc
 
@@ -99,12 +100,18 @@ def _replace_trailing_whitespace_normalized(original: str, search_block: str, re
         )
     start_idx, prefix = matches[0]
     last_raw = orig_keepends[start_idx + k - 1]
-    line_ending = "\r\n" if last_raw.endswith("\r\n") else ("\n" if last_raw.endswith("\n") else "")
-    replacement = "" if not replace_block else "".join(
-        prefix + line if line.strip() else line for line in replace_block.splitlines(keepends=True)
-    )
-    if replacement and line_ending and not replacement.endswith(("\n", "\r\n")):
-        replacement += line_ending
+    line_ending = "\r\n" if "\r\n" in original else "\n"
+    last_ending = "\r\n" if last_raw.endswith("\r\n") else ("\n" if last_raw.endswith("\n") else "")
+    normalized_lines: list[str] = []
+    raw_replace_lines = replace_block.splitlines(keepends=True) if replace_block else []
+    for raw_line in raw_replace_lines:
+        has_eol = raw_line.endswith(("\r\n", "\n", "\r"))
+        body = raw_line.rstrip("\r\n")
+        eol = line_ending if has_eol else ""
+        normalized_lines.append((prefix + body if body.strip() else body) + eol)
+    replacement = "".join(normalized_lines)
+    if replacement and last_ending and not replacement.endswith(("\n", "\r\n")):
+        replacement += last_ending
     return "".join(orig_keepends[:start_idx]) + replacement + "".join(orig_keepends[start_idx + k :])
 
 

@@ -17,6 +17,7 @@ from onecode.web.chat_controls import (
     direct_tool_chat_completion,
     extract_conversation_overrides,
     format_help_markdown,
+    format_recover_markdown,
     format_verifiers_markdown,
     format_verify_markdown,
     parse_control_assignments,
@@ -501,6 +502,8 @@ def _handle_chat_slash_command(
         content = format_verifiers_markdown(workspace)
     elif cmd == "/verify":
         content = format_verify_markdown(workspace, arg)
+    elif cmd == "/recover":
+        content = format_recover_markdown(workspace, arg)
     elif cmd == "/use":
         content = _format_slash_use(workspace, arg, overrides or {})
     else:
@@ -645,7 +648,9 @@ def handle_onecode_run_resume(run_id: str, body: dict[str, Any]) -> tuple[dict[s
     except MissingModelApiKey as exc:
         return error_payload("model_configuration_missing", str(exc)), 503
     except ModelProviderError as exc:
-        return error_payload("model_provider_error", str(exc)), 502
+        from onecode.kernel.execution_tools import redact_sensitive_text
+
+        return error_payload("model_provider_error", redact_sensitive_text(str(exc))), 502
     return _bound("attach_shell_projection")(public_state_record(result)), 200
 
 
@@ -1029,26 +1034,73 @@ def direct_chat_completion(
         content = message_content_to_text(message.get("content"))
         if content.strip():
             chat_messages.append({"role": message["role"], "content": content})
-    body = json.dumps({"model": config.model, "messages": chat_messages}).encode("utf-8")
-    request = urllib.request.Request(
-        config.endpoint,
-        data=body,
-        headers={"Authorization": f"Bearer {resolved_api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        from onecode.kernel.http_safety import safe_opener
+    user_agent = os.environ.get("ONECODE_USER_AGENT", "onecode/1.9")
+    from onecode.kernel.execution_tools import redact_sensitive_text
+    from onecode.kernel.model_provider import resumable_model_status
 
-        with safe_opener().open(request, timeout=timeout_seconds) as response:
-            payload = json.loads(read_bounded_response(response).decode("utf-8"))
-    except TimeoutError as exc:
-        raise TimeoutError("direct chat request timed out") from exc
-    except urllib.error.URLError as exc:
-        raise ModelProviderError(f"direct chat request failed: {exc.reason}") from exc
-    except json.JSONDecodeError as exc:
-        raise ModelProviderError("direct chat response was not valid JSON") from exc
-    except ValueError as exc:
-        raise ModelProviderError("direct chat response exceeds maximum size") from exc
+    channels: list[tuple[str, str, str]] = [(config.endpoint, resolved_api_key, config.model)]
+    try:
+        from onecode.kernel.effective_model_config import resolve_fallback_endpoints
+
+        stored = _bound("read_model_config")(include_secret=True)
+        for fb in resolve_fallback_endpoints(
+            os.environ,
+            stored,
+            primary_endpoint=config.endpoint,
+            default_provider=config.provider_kind,
+            default_model=config.model,
+        ):
+            channels.append((fb.endpoint, fb.api_key, fb.model or config.model))
+    except (OSError, ValueError):
+        pass
+    payload: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    from onecode.kernel.http_safety import safe_opener
+
+    for ch_idx, (ch_endpoint, ch_key, ch_model) in enumerate(channels):
+        max_attempts = 2 if ch_idx == 0 and len(channels) == 1 else 1
+        body = json.dumps({"model": ch_model, "messages": chat_messages}).encode("utf-8")
+        for _ in range(max_attempts):
+            request = urllib.request.Request(
+                ch_endpoint,
+                data=body,
+                headers={
+                    "Authorization": f"Bearer {ch_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": user_agent,
+                },
+                method="POST",
+            )
+            try:
+                with safe_opener().open(request, timeout=timeout_seconds) as response:
+                    payload = json.loads(read_bounded_response(response).decode("utf-8"))
+                break
+            except TimeoutError as exc:
+                last_error = TimeoutError("direct chat request timed out")
+                last_error.__cause__ = exc
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                msg = redact_sensitive_text(f"HTTP {code}: {exc.reason}")
+                exc.close()
+                last_error = ModelProviderError(f"direct chat request failed: {msg}", status_code=code, retryable=resumable_model_status(code))
+                if not resumable_model_status(code):
+                    raise last_error from exc
+            except urllib.error.URLError as exc:
+                last_error = ModelProviderError(f"direct chat request failed: {redact_sensitive_text(str(exc.reason))}", retryable=True)
+                last_error.__cause__ = exc
+            except json.JSONDecodeError as exc:
+                raise ModelProviderError("direct chat response was not valid JSON") from exc
+            except UnicodeDecodeError as exc:
+                last_error = ModelProviderError("direct chat response contained invalid UTF-8 bytes", retryable=True)
+                last_error.__cause__ = exc
+            except ValueError as exc:
+                raise ModelProviderError("direct chat response exceeds maximum size") from exc
+        if payload is not None:
+            break
+    if payload is None:
+        if isinstance(last_error, (TimeoutError, ModelProviderError)):
+            raise last_error
+        raise ModelProviderError("direct chat request failed")
     if not isinstance(payload, dict):
         raise ModelProviderError("direct chat response must be an object")
     choices = payload.get("choices")
@@ -1148,7 +1200,9 @@ def _handle_tool_passthrough(body: dict[str, Any], model: str) -> tuple[dict[str
     except MissingModelApiKey as exc:
         return error_payload("model_configuration_missing", str(exc)), 503
     except ModelProviderError as exc:
-        return error_payload("model_provider_error", str(exc)), 502
+        from onecode.kernel.execution_tools import redact_sensitive_text
+
+        return error_payload("model_provider_error", redact_sensitive_text(str(exc))), 502
     return payload, 200
 
 
@@ -1198,7 +1252,9 @@ def _handle_chat_resume_command(
     except MissingModelApiKey as exc:
         return error_payload("model_configuration_missing", str(exc)), 503
     except ModelProviderError as exc:
-        return error_payload("model_provider_error", str(exc)), 502
+        from onecode.kernel.execution_tools import redact_sensitive_text
+
+        return error_payload("model_provider_error", redact_sensitive_text(str(exc))), 502
     return chat_completion_payload(format_run_result(result, "model"), model, result, "model"), 200
 
 
@@ -1378,7 +1434,9 @@ def handle_chat_completion(
         }
         mode = "no_action"
     except ModelProviderError as exc:
-        return error_payload("model_provider_error", str(exc)), 502
+        from onecode.kernel.execution_tools import redact_sensitive_text
+
+        return error_payload("model_provider_error", redact_sensitive_text(str(exc))), 502
 
     content = format_run_result(result, mode)
     if isinstance(metadata, dict):

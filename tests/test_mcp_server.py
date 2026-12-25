@@ -38,6 +38,7 @@ class McpServerTests(unittest.TestCase):
             "onecode_verifier_presets",
             "onecode_run_task",
             "onecode_resume",
+            "onecode_recover_workspace",
         ]
         self.assertEqual(names, expected)
         self.assertIsNone(handle_mcp_message({"jsonrpc": "2.0", "method": "notifications/initialized"}))
@@ -356,7 +357,7 @@ class McpServerTests(unittest.TestCase):
             )
             responses = [json.loads(line) for line in completed.stdout.splitlines() if line.strip()]
             self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
-            self.assertEqual(len(responses[1]["result"]["tools"]), 10)
+            self.assertEqual(len(responses[1]["result"]["tools"]), 11)
             self.assertFalse(responses[2]["result"]["isError"])
             self.assertFalse(responses[3]["result"]["isError"])
             self.assertTrue(responses[4]["result"]["isError"])

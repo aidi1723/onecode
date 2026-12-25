@@ -45,6 +45,7 @@ DEFAULT_ONECODE_AGENT_TOOLS = (
     "run_task_mcp_onecode",
     "resume_mcp_onecode",
     "sandbox_mcp_onecode",
+    "recover_workspace_mcp_onecode",
 )
 _SHELL_BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -218,6 +219,7 @@ def build_runtime_config(config: ShellLaunchConfig) -> Path:
                 "        - 'mcp:onecode:onecode_resume'",
                 "        - 'mcp:onecode:onecode_verify'",
                 "        - 'mcp:onecode:onecode_sandbox'",
+                "        - 'mcp:onecode:onecode_recover_workspace'",
                 "      reason: '执行 OneCode 内核工具 {tool} 前请先审批确认。'",
                 "      allowAlways: false",
                 "    checkpointer:",
@@ -652,7 +654,7 @@ def _http_json(
 def _default_agent_payload(workspace: Path) -> dict[str, Any]:
     return {
         "name": DEFAULT_ONECODE_AGENT_NAME,
-        "description": "绑定 OneCode 全部 10 个内核 MCP 工具：只读工具自动放行，执行/验证/续跑/沙箱工具弹出中文审批框。",
+        "description": "绑定 OneCode 全部 11 个内核 MCP 工具：只读工具自动放行，执行/验证/续跑/沙箱/基线恢复工具弹出中文审批框。",
         "provider": "OneCode",
         "model": "onecode-agent",
         "tools": list(DEFAULT_ONECODE_AGENT_TOOLS),

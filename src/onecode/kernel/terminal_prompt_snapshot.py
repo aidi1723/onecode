@@ -376,6 +376,7 @@ def capture_prompt_snapshot(session: Any, *, include_fault_hints: bool = True,
         finish_runs_verifiers=bool(session.verifier_specs), execution_scope=session.execution_scope.value,
         restoration_view=restoration_view,
         broad_read_eviction_risk=broad_read_eviction_risk,
+        milestone_intermediate=bool(getattr(session, 'milestone_intermediate', False)),
         delivered_lines_by_version={(path, history['version']): set(history['lines']) for path, history in session.file_read_history.items()})
     add('status', 0, '\n' + directive if directive else '')
     add('spatial_advice', 3, loop._spatial_dynamics_directive(session))

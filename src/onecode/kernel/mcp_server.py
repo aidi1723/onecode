@@ -138,6 +138,19 @@ _TOOLS = (
             "required": ["workspace", "run_id"],
         },
     },
+    {
+        "name": "onecode_recover_workspace",
+        "description": "预览或显式采纳当前工作区基线（用于人工修改后解除 asset_hash_mismatch，不认证测试通过）。",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "workspace": {"type": "string"},
+                "action": {"type": "string", "enum": ["preview", "adopt"]},
+                "reason": {"type": "string"},
+            },
+            "required": ["workspace"],
+        },
+    },
 )
 
 
@@ -258,6 +271,8 @@ def _call_tool(
         return _handle_run_task(workspace, arguments, is_resume=False, progress_token=progress_token, notify=notify)
     if name == "onecode_resume":
         return _handle_run_task(workspace, arguments, is_resume=True, progress_token=progress_token, notify=notify)
+    if name == "onecode_recover_workspace":
+        return _handle_recover_workspace(workspace, arguments)
     return _text({"status": "failed", "reason": "unknown_tool"}, is_error=True)
 
 
@@ -396,6 +411,38 @@ def _compact_mcp_run_summary(workspace: Path, result: dict[str, Any]) -> dict[st
         "shell_projection": projected.get("shell_projection"),
         "workspace": str(workspace),
     }
+
+
+def _handle_recover_workspace(workspace: Path, arguments: dict[str, Any]) -> dict[str, Any]:
+    from onecode.kernel.workspace_recovery import adopt_workspace_baseline, recovery_preview
+
+    action = str(arguments.get("action") or "preview").strip().lower()
+    if action not in {"preview", "adopt"}:
+        return _text({"status": "failed", "reason": "invalid_action", "detail": "action must be preview or adopt"}, is_error=True)
+    try:
+        preview = recovery_preview(workspace)
+        if action == "preview":
+            return _text({"status": "completed", "workspace": str(workspace), "preview": preview})
+        reason = str(arguments.get("reason") or "").strip()
+        if not reason:
+            return _text({"status": "failed", "reason": "missing_reason", "detail": "reason is required when action=adopt"}, is_error=True)
+        if not preview.get("wal_head"):
+            return _text({"status": "failed", "reason": "no_wal_head", "detail": "workspace has no WAL entries to adopt from"}, is_error=True)
+        adopted = adopt_workspace_baseline(
+            workspace,
+            expected_wal_head=str(preview["wal_head"]),
+            expected_input_sha256=str(preview["input_sha256"]),
+            reason=reason,
+        )
+        return _text({
+            "status": "completed",
+            "workspace": str(workspace),
+            "run_id": adopted.get("run_id"),
+            "delivery_status": adopted.get("delivery_status"),
+            "workspace_recovery": adopted.get("workspace_recovery"),
+        })
+    except (OSError, ValueError) as exc:
+        return _text({"status": "failed", "reason": type(exc).__name__, "detail": str(exc), "workspace": str(workspace)}, is_error=True)
 
 
 def _handle_inspect(workspace: Path, arguments: dict[str, Any]) -> dict[str, Any]:

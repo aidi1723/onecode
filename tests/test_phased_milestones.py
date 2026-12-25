@@ -150,19 +150,20 @@ class PhasedMilestonesTests(unittest.TestCase):
                     cwd=vspec.cwd,
                 )
 
-            with patch("onecode.kernel.terminal_acceptance.run_verifier", side_effect=_fake_run_verifier):
-                res = run_phased_terminal_session(
-                    "Update VAL_A, VAL_B, VAL_C to 2",
-                    ws,
-                    provider,
-                    max_turns=12,
-                    plan_turns=3,
-                    auto_approved_for_eval=True,
-                    rollback_on_failure=True,
-                    verifier_specs=(spec,),
-                    sandbox_config=SandboxConfig(workspace=ws),
-                    on_step=lambda step: step_turns.append(step.turn_index),
-                )
+            with patch.dict("os.environ", {"ONECODE_ENABLE_MILESTONES": "1"}):
+                with patch("onecode.kernel.terminal_acceptance.run_verifier", side_effect=_fake_run_verifier):
+                    res = run_phased_terminal_session(
+                        "Update VAL_A, VAL_B, VAL_C to 2",
+                        ws,
+                        provider,
+                        max_turns=12,
+                        plan_turns=3,
+                        auto_approved_for_eval=True,
+                        rollback_on_failure=True,
+                        verifier_specs=(spec,),
+                        sandbox_config=SandboxConfig(workspace=ws),
+                        on_step=lambda step: step_turns.append(step.turn_index),
+                    )
             self.assertEqual(res["status"], "completed")
             self.assertEqual(res["milestones_total"], 2)
             self.assertEqual(res["milestones_completed"], 2)
@@ -210,15 +211,16 @@ class PhasedMilestonesTests(unittest.TestCase):
                 idx["n"] += 1
                 return out
 
-            res = run_phased_terminal_session(
-                "Update A and B",
-                ws,
-                provider,
-                max_turns=10,
-                plan_turns=2,
-                auto_approved_for_eval=True,
-                rollback_on_failure=True,
-            )
+            with patch.dict("os.environ", {"ONECODE_ENABLE_MILESTONES": "1"}):
+                res = run_phased_terminal_session(
+                    "Update A and B",
+                    ws,
+                    provider,
+                    max_turns=10,
+                    plan_turns=2,
+                    auto_approved_for_eval=True,
+                    rollback_on_failure=True,
+                )
             self.assertEqual(res["status"], "halted")
             self.assertEqual(res["milestones_total"], 2)
             self.assertEqual(res["milestones_completed"], 0)
@@ -267,15 +269,16 @@ class PhasedMilestonesTests(unittest.TestCase):
                 idx["n"] += 1
                 return out
 
-            res = run_phased_terminal_session(
-                "Update A, B, and C to 2",
-                ws,
-                provider,
-                max_turns=10,
-                plan_turns=2,
-                auto_approved_for_eval=True,
-                rollback_on_failure=True,
-            )
+            with patch.dict("os.environ", {"ONECODE_ENABLE_MILESTONES": "1"}):
+                res = run_phased_terminal_session(
+                    "Update A, B, and C to 2",
+                    ws,
+                    provider,
+                    max_turns=10,
+                    plan_turns=2,
+                    auto_approved_for_eval=True,
+                    rollback_on_failure=True,
+                )
             self.assertEqual(res["status"], "completed")
             # 3 original milestones collapsed to 2 (M1 + M2-final).
             self.assertEqual(res["milestones_total"], 2)

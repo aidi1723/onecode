@@ -175,7 +175,18 @@ def _is_test_source(obj):
         return True
     tests_dir = root / "tests"
     try:
-        return Path(src).resolve().is_relative_to(tests_dir.resolve() if tests_dir.is_dir() else root)
+        resolved = Path(src).resolve()
+        if resolved.is_relative_to(tests_dir.resolve() if tests_dir.is_dir() else root):
+            return True
+        unittest_dir = Path(unittest.__file__).resolve().parent
+        if resolved.is_relative_to(unittest_dir):
+            return True
+        if tests_dir.is_dir() and resolved.is_relative_to(root):
+            rel_parts = resolved.relative_to(root).parts
+            if len(rel_parts) >= 3 and "test" in [p.lower() for p in rel_parts[1:-1]]:
+                if (resolved.parent / "__init__.py").is_file():
+                    return True
+        return False
     except OSError:
         return False
 
@@ -202,7 +213,7 @@ def _verify_runner_integrity(test_obj=None):
         cls_obj = type(test_obj)
         if cls_obj.run is not _orig_tc_run and not _is_test_source(cls_obj.run):
             _tampered.append(f"subclass TestCase.run overridden outside tests: {cls_obj.__name__}")
-        for _attr in ("fail", "failureException", *(_k for _k in _orig_tc_attrs if _k.startswith("assert"))):
+        for _attr in ("_callTestMethod", "fail", "failureException", *(_k for _k in _orig_tc_attrs if _k.startswith("assert"))):
             _orig_val = _orig_tc_attrs.get(_attr)
             _cur_val = getattr(cls_obj, _attr, None)
             _raw_orig = getattr(unittest.TestCase, _attr, None)
@@ -774,6 +785,12 @@ def _guarded_declared_command(command: list[str]) -> tuple[list[str], str | None
     return guarded_unittest_command(command), None, is_unittest
 
 
+def _verifier_exception_result(
+    reason: str, message: str, failure_kind: VerifierFailureKind = "exception"
+) -> tuple[bytes, bytes, VerifierStatus, str, VerifierFailureKind, int | None]:
+    return b"", message.encode("utf-8"), "failed", reason, failure_kind, None
+
+
 def _verifier_budget_sandbox(config: SandboxConfig, command: list[str]) -> SandboxConfig:
     from onecode.kernel.model_budget import current_model_budget
 
@@ -874,12 +891,13 @@ def run_verifier(
                             stderr_str, is_unittest=is_unittest, completion_token=completion_token,
                         )
             except FileNotFoundError:
-                stdout = b""
-                stderr = b"Sandbox required but Docker is not installed on host system."
-                status = "failed"
-                reason = "sandbox_required"
-                failure_kind = "exception"
-                exit_code = None
+                stdout, stderr, status, reason, failure_kind, exit_code = _verifier_exception_result(
+                    "sandbox_required", "Sandbox required but Docker is not installed on host system."
+                )
+            except ValueError as exc:
+                stdout, stderr, status, reason, failure_kind, exit_code = _verifier_exception_result(
+                    "sandbox_config_invalid", f"Sandbox configuration error: {exc}"
+                )
         else:
             stdout = b""
             stderr = b"Verifier execution halted: Sandbox configuration is required to execute verifier checks safely. Execution on the bare host is prohibited."

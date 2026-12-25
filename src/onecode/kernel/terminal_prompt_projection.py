@@ -405,8 +405,14 @@ def _status_directive_post_edit(
     finish_runs_verifiers: bool = False,
     execution_scope: Any = "full_terminal",
     broad_read_eviction_risk: bool = True,
+    milestone_intermediate: bool = False,
 ) -> str:
     """Compute Status Directive after implementation edits have landed."""
+    if milestone_intermediate:
+        return (
+            "Status Directive: Intermediate milestone edits are in place. Submit 'finish' now to hand off "
+            "cleanly to the next milestone (full verification runs on the final milestone)."
+        )
     steps_after = steps[last_mod_idx + 1 :] if last_mod_idx >= 0 else []
     final_turn = max_turns is not None and len(steps) + 1 >= max_turns
     final_note = f"CRITICAL FINAL TURN (Turn {len(steps) + 1} of {max_turns}). " if final_turn else ""
@@ -901,6 +907,7 @@ def _status_directive(
     execution_scope: Any = "full_terminal",
     restoration_view: RestorationView | None = None,
     broad_read_eviction_risk: bool = True,
+    milestone_intermediate: bool = False,
 ) -> str:
     horizon = _completion_horizon_directive(steps, max_turns=max_turns,
         verification_current=verification_current, target_declared=target_declared,
@@ -908,6 +915,11 @@ def _status_directive(
         sandbox_denied=sandbox_denied, unavailable_runners=unavailable_runners,
         current_modified_paths=current_modified_paths,
         restoration_view=restoration_view, delivered_lines_by_version=delivered_lines_by_version)
+    if milestone_intermediate and current_modified_paths:
+        return (
+            "Status Directive: Intermediate milestone edits are in place. Submit 'finish' now to hand off "
+            "cleanly to the next milestone (full verification runs on the final milestone)."
+        )
     if horizon is not None:
         return horizon
     if getattr(execution_scope, "value", execution_scope) == "read_only":
@@ -1012,6 +1024,7 @@ def _status_directive(
             target_declared=target_declared,
             finish_runs_verifiers=finish_runs_verifiers,
             broad_read_eviction_risk=broad_read_eviction_risk,
+            milestone_intermediate=milestone_intermediate,
         )
     return _status_directive_pre_edit(
         steps, workspace, pending_targets=pending_targets,

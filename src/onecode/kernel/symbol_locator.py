@@ -60,6 +60,16 @@ _FRAMEWORK_TEST_EXCLUDED_FILES = frozenset({"test.py", "tests.py", "conftest.py"
 _MAX_FRAMEWORK_SUPPORT_BYTES = 512 * 1024
 
 
+_FRAMEWORK_TESTCASE_BASES = frozenset({
+    "TestCase",
+    "SimpleTestCase",
+    "TransactionTestCase",
+    "LiveServerTestCase",
+    "IsolatedAsyncioTestCase",
+    "FunctionTestCase",
+})
+
+
 def _ast_contains_test_entrypoint(tree: ast.AST) -> bool:
     unittest_modules = {"unittest"}
     unittest_main_names: set[str] = set()
@@ -75,6 +85,11 @@ def _ast_contains_test_entrypoint(tree: ast.AST) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test_"):
             return True
+        if isinstance(node, ast.ClassDef):
+            for base in node.bases:
+                base_name = base.id if isinstance(base, ast.Name) else (base.attr if isinstance(base, ast.Attribute) else "")
+                if base_name in _FRAMEWORK_TESTCASE_BASES:
+                    return True
         if isinstance(node, ast.Call):
             func = node.func
             if isinstance(func, ast.Name) and func.id in unittest_main_names:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 import shlex
 import time
@@ -9,13 +10,15 @@ from typing import Any
 import urllib.error
 import urllib.request
 
-from onecode.kernel.model_config import read_bounded_response
+from onecode.kernel.execution_tools import redact_sensitive_text
+from onecode.kernel.model_config import read_bounded_response, read_model_config
 from onecode.kernel.model_provider import (
     MissingModelApiKey,
     ModelProviderError,
     ModelProviderTimeout,
     api_key_from_env,
     build_provider_config,
+    resumable_model_status,
 )
 
 ALLOWED_AGENT_MODES = frozenset({"classic", "terminal", "phased_terminal"})
@@ -253,7 +256,47 @@ def format_help_markdown() -> str:
         "- `/readonly <问题>` — 单次锁定 `read_only` 只读分析",
         "- `/run key=value ... -- <任务>` — 单次带覆盖参数执行任务",
         "- `/resume <run_id> [说明]` — 断点续跑指定运行",
+        "- `/recover` / `/recover adopt <原因>` — 预览或显式采纳当前工作区基线（解锁 `asset_hash_mismatch`，不代表测试通过）",
         "- 提示：直连 `OneCode` 支持逐轮流式输出与上述指令；需要原生中文审批弹窗时，请选择预置智能体「OneCode 内核助手」。",
+    ])
+
+
+def format_recover_markdown(workspace: Path, arg: str) -> str:
+    from onecode.kernel.workspace_recovery import adopt_workspace_baseline, recovery_preview
+
+    stripped = arg.strip()
+    if not stripped:
+        try:
+            preview = recovery_preview(workspace)
+        except (OSError, ValueError) as exc:
+            return f"工作区基线预览失败：`{redact_sensitive_text(str(exc))}`"
+        return "\n".join([
+            "### 工作区基线恢复预览",
+            f"- WAL 头：`{preview.get('wal_head')}`",
+            f"- 输入摘要：`{preview.get('input_sha256')}`（{preview.get('input_files')} 个文件）",
+            "- 说明：采纳新基线仅解除 `asset_hash_mismatch`，**不会**标记测试通过。",
+            "- 执行采纳：`/recover adopt <原因说明>`",
+        ])
+    parts = stripped.split(maxsplit=1)
+    if parts[0].lower() != "adopt" or len(parts) < 2 or not parts[1].strip():
+        return "用法：`/recover`（预览）或 `/recover adopt <原因说明>`"
+    reason = parts[1].strip()
+    try:
+        preview = recovery_preview(workspace)
+        if not preview.get("wal_head"):
+            return "当前工作区尚无 WAL 记录，无需执行基线恢复。"
+        adopted = adopt_workspace_baseline(
+            workspace,
+            expected_wal_head=str(preview["wal_head"]),
+            expected_input_sha256=str(preview["input_sha256"]),
+            reason=reason,
+        )
+    except (OSError, ValueError) as exc:
+        return f"工作区基线采纳失败：`{redact_sensitive_text(str(exc))}`"
+    return "\n".join([
+        "### 已采纳新的工作区基线",
+        f"- 运行 ID：`{adopted.get('run_id')}`",
+        f"- 状态：`{adopted.get('delivery_status')}`（未验证测试，请随后重新运行验证器）",
     ])
 
 
@@ -278,6 +321,113 @@ def _normalize_passthrough_messages(messages: Any) -> list[dict[str, Any]]:
     return normalized
 
 
+def _parse_tool_sse_response(response: Any) -> dict[str, Any]:
+    content_parts: list[str] = []
+    tool_calls_by_idx: dict[int, dict[str, Any]] = {}
+    finish_reason: str | None = None
+    resp_id: str | None = None
+    created: int | None = None
+    usage: dict[str, Any] | None = None
+    received = 0
+    for raw_line in response:
+        received += len(raw_line)
+        if received > 2_000_000:
+            raise ValueError("tool chat stream exceeds maximum size")
+        line = raw_line.decode("utf-8", errors="replace").strip()
+        if not line or not line.startswith("data: "):
+            continue
+        data_str = line[6:]
+        if data_str == "[DONE]":
+            break
+        try:
+            chunk = json.loads(data_str)
+        except json.JSONDecodeError as exc:
+            raise ModelProviderError("tool chat stream contained invalid JSON", retryable=True) from exc
+        if not isinstance(chunk, dict):
+            continue
+        if chunk.get("error"):
+            err = chunk["error"]
+            msg = str(err.get("message") if isinstance(err, dict) else err)
+            raise ModelProviderError(f"tool chat stream error: {redact_sensitive_text(msg[:200])}", retryable=True)
+        if not resp_id and isinstance(chunk.get("id"), str):
+            resp_id = chunk["id"]
+        if created is None and isinstance(chunk.get("created"), int):
+            created = chunk["created"]
+        if isinstance(chunk.get("usage"), dict):
+            usage = chunk["usage"]
+        choices = chunk.get("choices") or []
+        if not choices or not isinstance(choices[0], dict):
+            continue
+        delta = choices[0].get("delta") or {}
+        if isinstance(delta.get("content"), str) and delta["content"]:
+            content_parts.append(delta["content"])
+        for tc in delta.get("tool_calls") or ():
+            if not isinstance(tc, dict):
+                continue
+            idx = tc.get("index", 0)
+            if not isinstance(idx, int) or isinstance(idx, bool):
+                idx = 0
+            slot = tool_calls_by_idx.setdefault(
+                idx,
+                {"id": None, "type": "function", "function": {"name": "", "arguments": ""}},
+            )
+            if isinstance(tc.get("id"), str) and tc["id"]:
+                slot["id"] = tc["id"]
+            if isinstance(tc.get("type"), str) and tc["type"]:
+                slot["type"] = tc["type"]
+            fn = tc.get("function")
+            if isinstance(fn, dict):
+                if isinstance(fn.get("name"), str) and fn["name"]:
+                    slot["function"]["name"] += fn["name"]
+                if isinstance(fn.get("arguments"), str) and fn["arguments"]:
+                    slot["function"]["arguments"] += fn["arguments"]
+        reason = choices[0].get("finish_reason")
+        if isinstance(reason, str) and reason.strip():
+            finish_reason = reason
+    message: dict[str, Any] = {"role": "assistant", "content": "".join(content_parts) or None}
+    if tool_calls_by_idx:
+        message["tool_calls"] = [tool_calls_by_idx[k] for k in sorted(tool_calls_by_idx)]
+    return {
+        "id": resp_id,
+        "created": created,
+        "usage": usage,
+        "choices": [{"index": 0, "message": message, "finish_reason": finish_reason or ("tool_calls" if tool_calls_by_idx else "stop")}],
+    }
+
+
+def _read_tool_upstream_response(response: Any) -> dict[str, Any]:
+    headers = getattr(response, "headers", None)
+    if headers is None and callable(getattr(response, "info", None)):
+        headers = response.info()
+    ctype = str(headers.get("Content-Type", "") or "") if headers is not None and hasattr(headers, "get") else ""
+    if "text/event-stream" in ctype.lower():
+        return _parse_tool_sse_response(response)
+    parsed = json.loads(read_bounded_response(response).decode("utf-8"))
+    if not isinstance(parsed, dict):
+        raise ModelProviderError("tool chat response must be an object")
+    return parsed
+
+
+def _tool_chat_channels(primary_endpoint: str, primary_key: str, primary_model: str, provider_kind: str) -> list[tuple[str, str, str]]:
+    channels: list[tuple[str, str, str]] = [(primary_endpoint, primary_key, primary_model)]
+    try:
+        from onecode.kernel.effective_model_config import resolve_fallback_endpoints
+        import os as _os
+
+        stored = read_model_config(include_secret=True)
+        for fb in resolve_fallback_endpoints(
+            _os.environ,
+            stored,
+            primary_endpoint=primary_endpoint,
+            default_provider=provider_kind,
+            default_model=primary_model,
+        ):
+            channels.append((fb.endpoint, fb.api_key, fb.model or primary_model))
+    except (OSError, ValueError):
+        pass
+    return channels
+
+
 def direct_tool_chat_completion(
     body: dict[str, Any],
     *,
@@ -291,35 +441,69 @@ def direct_tool_chat_completion(
     resolved_api_key = api_key if api_key is not None else api_key_from_env(provider_kind=provider_kind)
     if resolved_api_key is None:
         raise MissingModelApiKey(f"{config.env_key} is required for tool chat")
-    upstream: dict[str, Any] = {
+    use_stream = os.environ.get("ONECODE_STREAM_CHAT", "").strip().lower() in {"1", "true", "yes", "on"}
+    base_upstream: dict[str, Any] = {
         "model": config.model,
         "messages": _normalize_passthrough_messages(body.get("messages")),
         "tools": body["tools"],
     }
+    if use_stream:
+        base_upstream["stream"] = True
+        base_upstream["stream_options"] = {"include_usage": True}
     for key in ("tool_choice", "parallel_tool_calls", "temperature", "max_tokens"):
         if key in body and body[key] is not None:
-            upstream[key] = body[key]
-    request = urllib.request.Request(
-        config.endpoint,
-        data=json.dumps(upstream).encode("utf-8"),
-        headers={"Authorization": f"Bearer {resolved_api_key}", "Content-Type": "application/json"},
-        method="POST",
-    )
-    try:
-        from onecode.kernel.http_safety import safe_opener
+            base_upstream[key] = body[key]
+    user_agent = os.environ.get("ONECODE_USER_AGENT", "onecode/1.9")
+    channels = _tool_chat_channels(config.endpoint, resolved_api_key, config.model, config.provider_kind)
+    raw: dict[str, Any] | None = None
+    last_error: Exception | None = None
+    from onecode.kernel.http_safety import safe_opener
 
-        with safe_opener().open(request, timeout=timeout_seconds) as response:
-            raw = json.loads(read_bounded_response(response).decode("utf-8"))
-    except TimeoutError as exc:
-        raise ModelProviderTimeout("tool chat request timed out") from exc
-    except urllib.error.URLError as exc:
-        raise ModelProviderError(f"tool chat request failed: {exc.reason}") from exc
-    except json.JSONDecodeError as exc:
-        raise ModelProviderError("tool chat response was not valid JSON") from exc
-    except ValueError as exc:
-        raise ModelProviderError("tool chat response exceeds maximum size") from exc
-    if not isinstance(raw, dict):
-        raise ModelProviderError("tool chat response must be an object")
+    for ch_idx, (ch_endpoint, ch_key, ch_model) in enumerate(channels):
+        max_attempts = 2 if ch_idx == 0 and len(channels) == 1 else 1
+        req_body = {**base_upstream, "model": ch_model}
+        for _ in range(max_attempts):
+            request = urllib.request.Request(
+                ch_endpoint,
+                data=json.dumps(req_body).encode("utf-8"),
+                headers={
+                    "Authorization": f"Bearer {ch_key}",
+                    "Content-Type": "application/json",
+                    "User-Agent": user_agent,
+                },
+                method="POST",
+            )
+            try:
+                with safe_opener().open(request, timeout=timeout_seconds) as response:
+                    raw = _read_tool_upstream_response(response)
+                break
+            except TimeoutError as exc:
+                last_error = ModelProviderTimeout("tool chat request timed out")
+                last_error.__cause__ = exc
+            except urllib.error.HTTPError as exc:
+                code = exc.code
+                msg = redact_sensitive_text(f"HTTP {code}: {exc.reason}")
+                exc.close()
+                last_error = ModelProviderError(f"tool chat request failed: {msg}", status_code=code, retryable=resumable_model_status(code))
+                if not resumable_model_status(code):
+                    raise last_error from exc
+            except urllib.error.URLError as exc:
+                last_error = ModelProviderError(f"tool chat request failed: {redact_sensitive_text(str(exc.reason))}", retryable=True)
+                last_error.__cause__ = exc
+            except ModelProviderError as exc:
+                last_error = ModelProviderError(redact_sensitive_text(str(exc)), status_code=exc.status_code, retryable=exc.retryable)
+                if exc.retryable is False:
+                    raise last_error from exc
+            except json.JSONDecodeError as exc:
+                raise ModelProviderError("tool chat response was not valid JSON") from exc
+            except ValueError as exc:
+                raise ModelProviderError("tool chat response exceeds maximum size") from exc
+        if raw is not None:
+            break
+    if raw is None:
+        if isinstance(last_error, (ModelProviderTimeout, ModelProviderError)):
+            raise last_error
+        raise ModelProviderError("tool chat request failed")
     choices = raw.get("choices")
     if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
         raise ModelProviderError("tool chat response missing choices")

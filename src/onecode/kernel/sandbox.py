@@ -502,20 +502,56 @@ def run_sandbox_smoke(
         write_sandbox_smoke_report(report_path, result)
         return result
 
+    import secrets
+    from onecode.kernel.path_guard import PathGuard, PathGuardError
+
+    nonce = secrets.token_hex(8)
+    marker_name = f".onecode-sandbox-smoke-{nonce}.tmp"
+    expected_marker = f"ok-{nonce}\n"
+    marker = config.workspace / marker_name
     command = [
         "python",
         "-c",
-        "from pathlib import Path; Path('sandbox-smoke.txt').write_text('ok\\n'); print(Path('/workspace').exists())",
+        (
+            f"from pathlib import Path; "
+            f"Path({marker_name!r}).write_text({expected_marker!r}); "
+            f"print(Path('/workspace').exists())"
+        ),
     ]
-    completed = run_in_sandbox(config, command)
-    marker = config.workspace / "sandbox-smoke.txt"
-    passed = completed.returncode == 0 and marker.exists() and marker.read_text(encoding="utf-8") == "ok\n"
-    stderr_tail = (completed.stderr or "")[-4096:]
-    stdout_tail = (completed.stdout or "")[-4096:]
-    if not passed and _docker_daemon_unavailable(stderr_tail):
+    try:
+        completed = run_in_sandbox(config, command)
+        marker_ok = False
+        try:
+            with PathGuard.open_contained(marker, config.workspace) as handle:
+                marker_ok = handle.read(len(expected_marker) + 16).decode("utf-8", errors="replace") == expected_marker
+        except (OSError, PathGuardError):
+            marker_ok = False
+        passed = completed.returncode == 0 and marker_ok
+        stderr_tail = (completed.stderr or "")[-4096:]
+        stdout_tail = (completed.stdout or "")[-4096:]
+        if not passed and _docker_daemon_unavailable(stderr_tail):
+            result = {
+                "status": "blocked",
+                "reason": "docker_daemon_unavailable",
+                "workspace": str(config.workspace),
+                "image": config.image,
+                "exit_code": completed.returncode,
+                "stdout_tail": stdout_tail,
+                "stderr_tail": stderr_tail,
+                "marker_path": str(marker),
+            }
+            write_sandbox_smoke_report(report_path, result)
+            return result
+
+        reason = None
+        if not passed:
+            if completed.returncode == 0 and "True" in (completed.stdout or "") and not marker_ok:
+                reason = "sandbox_mount_not_propagated"
+            else:
+                reason = "sandbox_smoke_failed"
         result = {
-            "status": "blocked",
-            "reason": "docker_daemon_unavailable",
+            "status": "completed" if passed else "failed",
+            "reason": reason,
             "workspace": str(config.workspace),
             "image": config.image,
             "exit_code": completed.returncode,
@@ -525,25 +561,12 @@ def run_sandbox_smoke(
         }
         write_sandbox_smoke_report(report_path, result)
         return result
-
-    reason = None
-    if not passed:
-        if completed.returncode == 0 and "True" in (completed.stdout or "") and not marker.exists():
-            reason = "sandbox_mount_not_propagated"
-        else:
-            reason = "sandbox_smoke_failed"
-    result = {
-        "status": "completed" if passed else "failed",
-        "reason": reason,
-        "workspace": str(config.workspace),
-        "image": config.image,
-        "exit_code": completed.returncode,
-        "stdout_tail": stdout_tail,
-        "stderr_tail": stderr_tail,
-        "marker_path": str(marker),
-    }
-    write_sandbox_smoke_report(report_path, result)
-    return result
+    finally:
+        try:
+            if marker.is_file() or marker.is_symlink():
+                marker.unlink()
+        except OSError:
+            pass
 
 
 def _docker_daemon_unavailable(stderr: str) -> bool:

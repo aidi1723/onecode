@@ -406,9 +406,13 @@ def append_global_wal_entry(context: OneCodeContext, result: dict[str, Any], *, 
             entries = read_validated_global_wal_entries(context.workspace_root)
             if not entries or entries[-1]['hash'] != expected_wal_head:
                 raise ValueError('recovery WAL head changed before adoption')
+        pre_rotate_tail = last_global_wal_hash(wal_path)
         rotate_global_wal_if_needed(wal_path)
         entry = global_wal_entry(context, result)
-        entry["prev"] = last_global_wal_hash(wal_path)
+        current_prev = last_global_wal_hash(wal_path)
+        entry["prev"] = current_prev
+        if current_prev is None and pre_rotate_tail is not None:
+            entry["prev_seg"] = pre_rotate_tail
         entry["hash"] = wal_entry_hash(entry)
         return append_json_line(wal_path, entry, fsync=fsync)
 

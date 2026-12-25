@@ -109,8 +109,18 @@ def decode_balance_mutation_tuple(value: Any) -> dict[str, Any] | None:
 
 def read_validated_global_wal_entries(workspace_root: Path) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
+    previous_segment_tail: str | None = None
     for wal_path in global_wal_paths(workspace_root):
-        entries.extend(read_validated_global_wal_segment(wal_path))
+        segment = read_validated_global_wal_segment(wal_path)
+        if not segment:
+            continue
+        first = segment[0]
+        if "prev_seg" in first:
+            expected_prev = first.get("prev_seg")
+            if not isinstance(expected_prev, str) or expected_prev != previous_segment_tail:
+                raise ValueError("global_wal_segment_chain_mismatch")
+        previous_segment_tail = segment[-1]["hash"]
+        entries.extend(segment)
     return entries
 
 

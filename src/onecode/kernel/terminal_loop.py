@@ -447,9 +447,11 @@ class TerminalSession:
         test_command_policy: TestCommandPolicyState | None = None,
         output_recovery_state: OutputRecoveryState | None = None,
         baseline_verification: VerificationRun | None = None,
+        milestone_intermediate: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
         self.task = task
+        self.milestone_intermediate = bool(milestone_intermediate)
         self.protected_files: frozenset[str] = frozenset(protected_python_files(task))
         self.protected_file_blocks = 0
         self._unmodified_finish_attempts = 0
@@ -692,33 +694,34 @@ class TerminalSession:
             if contract_error is not None:
                 return contract_error
         unresolved_steps = [step for step in self.steps if not _explicit_verifiers_resolve_failure(self, step)]
-        primary_failure = _post_edit_operation_failure(unresolved_steps)
-        if primary_failure is not None:
-            blocking_failures = _post_edit_operation_failures(unresolved_steps) or [primary_failure]
-            return _blocking_failure_finish_observation(blocking_failures)
-        if (
-            is_governance_enabled() and self._pending_regime_shift_recheck
-            and not self.sandbox_denied
-            and has_modified
-            and not (self._explicit_verifiers is not None and self._explicit_verifiers.current())
-        ):
-            self.regime_shift_recheck_blocks += 1
-            return TerminalObservation(
-                action_type="finish",
-                status="error",
-                reason="regime_shift_recheck_required",
-                stderr=(
-                    "Cannot finish (large state transition check): a multi-bit state transition (k >= 4 changed bits) "
-                    "occurred without a subsequent passing verification command. "
-                    "Run verification tests (e.g. unittest/pytest or python3 -c 'assert ...') before finishing."
-                ),
-            )
-        if self._explicit_verifiers is None and self.verifier_spec is not None and not self.sandbox_denied and not _target_verification_passed(self):
-            return TerminalObservation(
-                "finish", "error", reason="target_verification_required",
-                stderr="Cannot finish: run the declared target verification on the current unchanged workspace: "
-                       + " ".join(self.verifier_spec.command),
-            )
+        if not self.milestone_intermediate:
+            primary_failure = _post_edit_operation_failure(unresolved_steps)
+            if primary_failure is not None:
+                blocking_failures = _post_edit_operation_failures(unresolved_steps) or [primary_failure]
+                return _blocking_failure_finish_observation(blocking_failures)
+            if (
+                is_governance_enabled() and self._pending_regime_shift_recheck
+                and not self.sandbox_denied
+                and has_modified
+                and not (self._explicit_verifiers is not None and self._explicit_verifiers.current())
+            ):
+                self.regime_shift_recheck_blocks += 1
+                return TerminalObservation(
+                    action_type="finish",
+                    status="error",
+                    reason="regime_shift_recheck_required",
+                    stderr=(
+                        "Cannot finish (large state transition check): a multi-bit state transition (k >= 4 changed bits) "
+                        "occurred without a subsequent passing verification command. "
+                        "Run verification tests (e.g. unittest/pytest or python3 -c 'assert ...') before finishing."
+                    ),
+                )
+            if self._explicit_verifiers is None and self.verifier_spec is not None and not self.sandbox_denied and not _target_verification_passed(self):
+                return TerminalObservation(
+                    "finish", "error", reason="target_verification_required",
+                    stderr="Cannot finish: run the declared target verification on the current unchanged workspace: "
+                           + " ".join(self.verifier_spec.command),
+                )
         alignment_err = (None if _target_verification_passed(self) or not is_governance_enabled()
                        else _check_finish_nominal_actual_alignment(self, action))
         if alignment_err is not None:
@@ -1132,6 +1135,7 @@ def _attempt_turn_failover(
     candidates = provider.failover_candidates()
     last_error: Exception | None = primary_error
     for channel_idx, fb_adapter in candidates:
+        session.provider_retry_count += 1
         try:
             fb_planned = plan_terminal_view(
                 fb_adapter,
@@ -1228,7 +1232,6 @@ def _complete_planned_turn(provider: Any, session: TerminalSession) -> tuple[str
         prepared_request=planned.prepared_request,
         retry_on_timeout=planned.prepared_request is None and not has_failover,
     )
-    failover_attempted = False
     if (
         text is None
         and error is not None
@@ -1236,7 +1239,6 @@ def _complete_planned_turn(provider: Any, session: TerminalSession) -> tuple[str
         and not _is_non_transient_provider_error(error)
         and not _is_local_model_budget_error(error)
     ):
-        failover_attempted = True
         fb_planned, fb_view, fb_prompt, fb_text, fb_error = _attempt_turn_failover(
             provider,
             session,
@@ -1251,7 +1253,7 @@ def _complete_planned_turn(provider: Any, session: TerminalSession) -> tuple[str
             error = fb_error
             if fb_planned is not None and fb_view is not None:
                 planned, view, prompt = fb_planned, fb_view, fb_prompt
-    if planned.prepared_request is not None and not failover_attempted:
+    if planned.prepared_request is not None:
         timeout_downgrades: list[dict[str, Any]] = []
         prior_attempts = planned.planning_attempts
         for timeout_retry in range(2):
@@ -1496,6 +1498,7 @@ def run_terminal_session(
     replay_baseline: bool = False,
     runtime_budget: ModelRuntimeBudget | None = None,
     allow_budget_extension: bool = True,
+    milestone_intermediate: bool = False,
 ) -> dict[str, Any]:
     """Runs a multi-turn open-ended terminal exploration loop until finish or turn exhaustion."""
     from onecode.kernel.terminal_prompt_projection import confirmed_prompt_delivery
@@ -1524,6 +1527,7 @@ def run_terminal_session(
             test_command_policy=test_command_policy,
             output_recovery_state=output_recovery_state,
             baseline_verification=baseline_verification,
+            milestone_intermediate=milestone_intermediate,
         )
     except (OSError, ValueError) as exc:
         init_budget = current_model_budget()
