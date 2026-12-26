@@ -135,8 +135,31 @@ def _extract_phase1_inspected_files(phase1_steps: list[Any]) -> set[str]:
     inspected: set[str] = set()
     for step in phase1_steps:
         fields = _extract_step_fields(step)
-        if fields["action_type"] == "read_file" and fields["path"]:
-            inspected.add(strip_relative_prefix(fields["path"]))
+        action = step.get("action") if isinstance(step, dict) else getattr(step, "action", None)
+        obs = step.get("observation") if isinstance(step, dict) else getattr(step, "observation", None)
+        events = (obs.get("read_events") if isinstance(obs, dict) else getattr(obs, "read_events", None)) or ()
+        if fields["action_type"] == "read_file" and fields["status"] == "ok":
+            if events:
+                for ev in events:
+                    if isinstance(ev, dict) and ev.get("delivered") and ev.get("path"):
+                        inspected.add(strip_relative_prefix(str(ev["path"])))
+            else:
+                if fields["path"]:
+                    inspected.add(strip_relative_prefix(fields["path"]))
+                raw_paths = (action.get("paths") if isinstance(action, dict) else getattr(action, "paths", ())) or ()
+                for p in raw_paths:
+                    if isinstance(p, str) and p.strip():
+                        inspected.add(strip_relative_prefix(p.strip()))
+                    elif isinstance(p, dict) and isinstance(p.get("path"), str) and p["path"].strip():
+                        inspected.add(strip_relative_prefix(p["path"].strip()))
+                raw_ranges = (action.get("read_ranges") if isinstance(action, dict) else getattr(action, "read_ranges", ())) or ()
+                for rr in raw_ranges:
+                    if isinstance(rr, dict) and isinstance(rr.get("path"), str) and rr["path"].strip():
+                        inspected.add(strip_relative_prefix(rr["path"].strip()))
+        elif fields["action_type"] == "command" and fields["status"] == "ok" and events:
+            for ev in events:
+                if isinstance(ev, dict) and ev.get("delivered") and ev.get("path"):
+                    inspected.add(strip_relative_prefix(str(ev["path"])))
         elif fields["action_type"] == "locate_symbol" and fields["status"] == "ok":
             for path in _LOCATE_OUTPUT_PATH_RE.findall(fields["output"] or fields["stdout"]):
                 cleaned = strip_relative_prefix(path.strip())
@@ -288,13 +311,18 @@ def is_unavailable_pytest_observation(step_or_fields: Any) -> bool:
     fields = _extract_step_fields(step_or_fields)
     command = fields["command"]
     if (fields["action_type"] != "command" or fields["status"] != "error"
-            or fields["exit_code"] not in {1, 127} or fields["reason"] is not None
+            or fields["exit_code"] not in {1, 125, 126, 127}
+            or fields["reason"] not in {None, "tool_not_found", "test_runner_unavailable"}
             or not is_pytest_invocation(command) or observed_mutation_paths(fields)):
         return False
     diagnostic = fields["stderr"].strip()
     if re.search(r"Traceback|AssertionError|\b(?:FAILED|ERRORS?|\d+ (?:failed|passed|errors?))\b",
                  fields["stdout"], re.IGNORECASE):
         return False
+    from onecode.kernel.sandbox import container_executable_missing
+
+    if container_executable_missing(diagnostic) in {"pytest", "py.test"}:
+        return True
     if re.fullmatch(r"(?:(?:[^\n:]*[/\\])?(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?: )?"
                     r"No module named ['\"]?pytest['\"]?", diagnostic):
         return True
@@ -304,6 +332,74 @@ def is_unavailable_pytest_observation(step_or_fields: Any) -> bool:
     if re.fullmatch(re.escape(command[0]) + r": (?:command )?not found", diagnostic):
         return True
     return diagnostic == f"[Errno 2] No such file or directory: {command[0]!r}"
+
+
+_PIPELINE_FAILURE_MARKER_RE = re.compile(
+    r"(?:"
+    r"Traceback \(most recent call last\):"
+    r"|SyntaxError:"
+    r"|ImportError:"
+    r"|ModuleNotFoundError:"
+    r"|AttributeError:"
+    r"|TypeError:"
+    r"|NameError:"
+    r"|AssertionError"
+    r"|error\[E\d+\]"
+    r"|test result:\s*FAILED"
+    r"|^\s*FAILED\s*\("
+    r"|^\s*FAIL:\s"
+    r"|^\s*ERROR:\s"
+    r"|^---\s+FAIL:"
+    r")",
+    re.MULTILINE,
+)
+
+
+def _script_has_unquoted_pipe(script: str) -> bool:
+    quote = ""
+    i = 0
+    n = len(script)
+    while i < n:
+        ch = script[i]
+        if quote:
+            if ch == "\\" and quote != "'" and i + 1 < n:
+                i += 2
+                continue
+            if ch == quote:
+                quote = ""
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            i += 2
+            continue
+        if ch in {"'", '"'}:
+            quote = ch
+            i += 1
+            continue
+        if ch == "|":
+            if i + 1 < n and script[i + 1] == "|":
+                i += 2
+                continue
+            return True
+        i += 1
+    return False
+
+
+def is_masked_failing_pipeline_observation(step_or_fields: Any) -> bool:
+    """Detect shell pipelines that exited 0 while emitting clear failure/crash diagnostics."""
+    fields = _extract_step_fields(step_or_fields)
+    command = fields["command"]
+    if fields["action_type"] != "command" or fields["exit_code"] != 0:
+        return False
+    if len(command) < 3 or command[1] not in {"-c", "-lc", "-cl"}:
+        return False
+    if Path(command[0]).name.lower() not in {"sh", "bash", "zsh", "dash"}:
+        return False
+    script = str(command[2])
+    if "pipefail" in script or not _script_has_unquoted_pipe(script):
+        return False
+    combined = f"{fields['stdout']}\n{fields['stderr']}"
+    return _PIPELINE_FAILURE_MARKER_RE.search(combined) is not None
 
 
 _GIT_READ_ONLY_SUBCOMMANDS = frozenset({"diff", "status", "log", "show", "branch"})

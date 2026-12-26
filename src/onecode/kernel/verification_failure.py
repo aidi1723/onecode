@@ -1,9 +1,69 @@
 """Resolve executed failures using bound observations, not unrelated success."""
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+import posixpath
+import re
 from typing import Any
 
+from onecode.kernel.native_verifiers import native_test_runner
 from onecode.kernel.verification_evidence import VerificationRun, compare_verification_runs
-from onecode.kernel.verification_identity import normalized_verification_command
+from onecode.kernel.verification_identity import comparable_verification_command, normalized_verification_command
+
+
+_TIMEOUT_PYTHON_RUNNERS = frozenset({"unittest", "pytest", "py.test", "nosetests"})
+_TIMEOUT_DIRECT_RUNNERS = frozenset({"pytest", "py.test", "unittest", "nosetests", "jest", "vitest"})
+
+
+def _is_multiprocessing_runner_crash(step: Any, old_command: Sequence[str]) -> bool:
+    fam = _timeout_runner_family(old_command)
+    if fam is None or not fam.startswith("script:"):
+        return False
+    obs = step.observation
+    combined = f"{getattr(obs, 'stdout', '')}\n{getattr(obs, 'stderr', '')}"
+    return (
+        "cannot pickle 'traceback' object" in combined
+        or ("multiprocessing" in combined and "TypeError: cannot pickle" in combined)
+    )
+
+
+def _timeout_runner_family(command: Sequence[str]) -> str | None:
+    """Identify the runner/script family so narrowed passing runs can clear a timed-out broader run."""
+    if not command:
+        return None
+    native = native_test_runner(command)
+    if native is not None:
+        return native[0]
+    head = Path(command[0]).name.lower()
+    if head in _TIMEOUT_DIRECT_RUNNERS:
+        return "pytest" if head in {"pytest", "py.test"} else head
+    if not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?", head):
+        return None
+    idx = 1
+    while idx < len(command):
+        tok = command[idx]
+        if tok in {"-B", "-I", "-P", "-u"}:
+            idx += 1
+            continue
+        if tok in {"-W", "-X"} and idx + 1 < len(command):
+            idx += 2
+            continue
+        break
+    if idx >= len(command):
+        return None
+    first = command[idx]
+    if first == "-m" and idx + 1 < len(command):
+        mod = command[idx + 1]
+        if mod in _TIMEOUT_PYTHON_RUNNERS:
+            return "pytest" if mod in {"pytest", "py.test"} else mod
+        return None
+    if first in {"-c", "-m"} or first.startswith("-"):
+        return None
+    return "script:" + posixpath.normpath(first.replace("\\", "/")).lstrip("./")
+
+
+def _narrowed_timeout_verification_matches(old: Sequence[str], new: Sequence[str]) -> bool:
+    old_fam = _timeout_runner_family(old)
+    return bool(old_fam is not None and old_fam == _timeout_runner_family(new))
 
 
 def step_verification_run(step: Any) -> VerificationRun | None:
@@ -55,7 +115,16 @@ def success_resolves_failure(failed: Any, successful: Any) -> bool:
             return False
     old = tuple(getattr(failed.observation, 'logical_command', ()) or failed.action.command)
     new = tuple(getattr(successful.observation, 'logical_command', ()) or successful.action.command)
-    return normalized_verification_command(old) == normalized_verification_command(new)
+    if (
+        normalized_verification_command(old) == normalized_verification_command(new)
+        or comparable_verification_command(old) == comparable_verification_command(new)
+    ):
+        return True
+    if getattr(failed.observation, 'reason', None) == 'command_timeout':
+        return _narrowed_timeout_verification_matches(old, new)
+    if _is_multiprocessing_runner_crash(failed, old):
+        return _narrowed_timeout_verification_matches(old, new)
+    return False
 
 
 def successful_restoration_boundary(step: Any) -> bool:

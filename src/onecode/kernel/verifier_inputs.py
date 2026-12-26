@@ -11,7 +11,7 @@ import stat
 
 from onecode.kernel.path_guard import PathGuard, PathGuardError
 
-MAX_SNAPSHOT_ENTRIES = 20_000
+MAX_SNAPSHOT_ENTRIES = 100_000
 MAX_SNAPSHOT_BYTES = 256 * 1024 * 1024
 MAX_SNAPSHOT_DEPTH = 128
 _EXCLUDED_DIRS = frozenset({

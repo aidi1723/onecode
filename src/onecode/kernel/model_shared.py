@@ -224,12 +224,15 @@ def _with_sandbox_tests(
     if sandbox_config is None:
         return result
 
-    from onecode.kernel.native_verifiers import detect_default_workspace_verifier
+    from onecode.kernel.native_verifiers import (
+        detect_default_workspace_verifier,
+        should_fallback_to_python_unittest,
+    )
 
     timeout_ms = max(1000, int(sandbox_config.timeout_seconds * 1000))
     spec = detect_default_workspace_verifier(workspace, timeout_ms=timeout_ms)
     if spec is None:
-        if not (workspace / "tests").is_dir():
+        if not should_fallback_to_python_unittest(workspace):
             return result
         spec = VerifierSpec(
             id="python-unittest",

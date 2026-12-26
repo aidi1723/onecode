@@ -37,6 +37,7 @@ _IGNORE_DIRS = {
     ".git", ".venv", "venv", ".tox", ".nox", "__pycache__",
     ".mypy_cache", ".pytest_cache", ".ruff_cache", "build", "dist",
     "egg-info", ".eggs", ".onecode", "node_modules", "target", "vendor",
+    ".cargo",
 }
 
 
@@ -382,8 +383,18 @@ class FaultLocation:
 class WorkspaceSymbolIndex:
     """AST-driven index of classes, functions, methods, and import relations."""
 
-    def __init__(self, workspace: Path) -> None:
+    def __init__(
+        self,
+        workspace: Path,
+        *,
+        max_files: int = 1_500,
+        max_file_bytes: int = 512 * 1024,
+    ) -> None:
         self.workspace = workspace.resolve()
+        self.max_files = max_files
+        self.max_file_bytes = max_file_bytes
+        self.truncated = False
+        self._pinned_files: set[str] = set()
         self.symbols_by_name: dict[str, list[SymbolDef]] = {}
         self.symbols_by_file: dict[str, list[SymbolDef]] = {}
         self.imports_by_file: dict[str, dict[str, ImportRef]] = {}
@@ -400,16 +411,65 @@ class WorkspaceSymbolIndex:
         return dir_name in _IGNORE_DIRS or dir_name.endswith(".egg-info")
 
     def _collect_source_files(self) -> list[Path]:
-        files: list[Path] = []
+        non_test: list[Path] = []
+        tests: list[Path] = []
+        pinned: list[Path] = []
         for root, dirs, filenames in os.walk(self.workspace):
-            dirs[:] = [d for d in dirs if not self._should_skip_dir(d)]
-            for fn in filenames:
+            dirs[:] = sorted(d for d in dirs if not self._should_skip_dir(d))
+            for fn in sorted(filenames):
                 ext = posixpath.splitext(fn)[1].casefold()
-                if ext in _LANG_EXTENSIONS:
-                    candidate = Path(root) / fn
-                    if not candidate.is_symlink():
-                        files.append(candidate)
-        return files
+                if ext not in _LANG_EXTENSIONS:
+                    continue
+                candidate = Path(root) / fn
+                if candidate.is_symlink():
+                    continue
+                try:
+                    rel = candidate.relative_to(self.workspace).as_posix()
+                except ValueError:
+                    continue
+                if rel in self._pinned_files:
+                    pinned.append(candidate)
+                elif is_any_test_path(rel, workspace=self.workspace):
+                    tests.append(candidate)
+                else:
+                    non_test.append(candidate)
+        ordered = [*pinned, *non_test, *tests]
+        if len(ordered) > self.max_files:
+            self.truncated = True
+            keep = max(self.max_files, len(pinned))
+            return ordered[:keep]
+        self.truncated = False
+        return ordered
+
+    def index_file(self, rel_path: str) -> None:
+        """Index a single workspace-relative file on demand (even if initial scan truncated)."""
+        norm = rel_path.replace("\\", "/").strip().removeprefix("./")
+        if not norm or norm.startswith("/") or ".." in norm.split("/"):
+            return
+        try:
+            candidate = PathGuard.resolve_read_target(self.workspace, norm)
+        except PathGuardError:
+            return
+        if candidate.is_symlink() or not candidate.is_file():
+            return
+        ext = posixpath.splitext(candidate.name)[1].casefold()
+        if ext not in _LANG_EXTENSIONS:
+            return
+        try:
+            st = candidate.stat()
+            if st.st_size > self.max_file_bytes:
+                return
+            canonical = candidate.relative_to(self.workspace).as_posix()
+        except (OSError, ValueError):
+            return
+        self._pinned_files.add(canonical)
+        if self._mtimes.get(canonical) == st.st_mtime_ns:
+            return
+        if canonical in self._mtimes or canonical in self.symbols_by_file:
+            self._drop_file(canonical)
+        self._parse_file(candidate)
+        self._mtimes[canonical] = st.st_mtime_ns
+        self.scanned_files_count = len(self.symbols_by_file)
 
     def _parse_file(self, file_path: Path) -> None:
         try:
@@ -420,6 +480,8 @@ class WorkspaceSymbolIndex:
             return
 
         try:
+            if file_path.stat().st_size > self.max_file_bytes:
+                return
             content = file_path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
             return
@@ -839,12 +901,16 @@ class SymbolLocator:
             resolved = Path(p).resolve()
             return resolved.relative_to(self.workspace).as_posix()
         except (ValueError, OSError):
-            for part in p.split("/"):
-                if part in {"src", "lib", "tests", "app"}:
-                    idx = p.find(part)
-                    if idx >= 0:
-                        return p[idx:]
-            return posixpath.normpath(p)
+            pass
+        if p.startswith("/workspace/"):
+            return posixpath.normpath(p.removeprefix("/workspace/"))
+        parts = [seg for seg in p.split("/") if seg]
+        for idx, part in enumerate(parts):
+            if part in {"src", "lib", "tests", "app"}:
+                candidate = posixpath.normpath("/".join(parts[idx:]))
+                if candidate and not candidate.startswith("..") and (self.workspace / candidate).exists():
+                    return candidate
+        return posixpath.normpath(p)
 
     def extract_failing_symbols(self, text: str) -> list[str]:
         names: list[str] = []
@@ -932,6 +998,9 @@ class SymbolLocator:
         test_file_hint: str | None = None,
     ) -> list[FaultLocation]:
         frames = self.parse_stack_frames(failure_text)
+        for frame in frames:
+            if (self.workspace / frame.file_path).is_file():
+                self.index.index_file(frame.file_path)
         candidate_symbols = self.extract_failing_symbols(failure_text)
         for tok in self._extract_tokens_from_test_scope(frames):
             if tok not in candidate_symbols:

@@ -516,6 +516,14 @@ def _verify_terminal_candidate(
     if snapshot is not None and "rollback" not in verified and (
         verified.get("status") != "completed" or verified.get("delivery_status") == "blocked"
     ):
+        if "pre_rollback_modified_files" not in verified:
+            try:
+                pre_rb = snapshot.capture_pre_rollback_summary()
+                if pre_rb.get("modified_files"):
+                    verified["pre_rollback_modified_files"] = list(pre_rb["modified_files"])
+                    verified["pre_rollback_summary"] = pre_rb
+            except (OSError, ValueError):
+                pass
         try:
             verified["rollback"] = snapshot.rollback()
         except (OSError, ValueError) as exc:
@@ -540,6 +548,9 @@ _FORWARDED_TERMINAL_RESULT_KEYS = (
     "milestones_total",
     "milestones_completed",
     "milestones",
+    "pre_rollback_modified_files",
+    "pre_rollback_summary",
+    "unavailable_runners",
 )
 
 
@@ -658,56 +669,61 @@ def _run_terminal_model_task(
     effective_phased = ctx.phased or (os.environ.get("ONECODE_PHASED_SESSION", "").lower() in {"1", "true", "yes"})
     session_snapshot = WorkspaceSnapshot(ctx.workspace) if effective_rollback else None
     verifier_spec, verifier_sandbox = _terminal_verifier_policy(ctx)
-    if effective_phased:
-        from onecode.kernel.phased_terminal import run_phased_terminal_session
-        term_result = run_phased_terminal_session(
-            ctx.task,
-            ctx.workspace,
+    from onecode.kernel.sandbox import cleanup_workspace_sandbox
+
+    try:
+        if effective_phased:
+            from onecode.kernel.phased_terminal import run_phased_terminal_session
+            term_result = run_phased_terminal_session(
+                ctx.task,
+                ctx.workspace,
+                adapted_provider,
+                max_turns=max_turns,
+                approval_mode=ctx.approval_mode,
+                execution_approval=term_approval_callback,
+                auto_approved_for_eval=auto_approved_for_eval,
+                on_step=on_step_callback,
+                execution_scope=ctx.execution_scope,
+                rollback_on_failure=effective_rollback,
+                snapshot=session_snapshot,
+                verifier_spec=verifier_spec,
+                verifier_specs=ctx.verifier_specs,
+                sandbox_config=verifier_sandbox,
+                require_modification=ctx.require_modification,
+            )
+        else:
+            term_result = run_terminal_session(
+                ctx.task,
+                ctx.workspace,
+                adapted_provider,
+                max_turns=max_turns,
+                approval_mode=ctx.approval_mode,
+                execution_approval=term_approval_callback,
+                auto_approved_for_eval=auto_approved_for_eval,
+                on_step=on_step_callback,
+                execution_scope=ctx.execution_scope,
+                rollback_on_failure=effective_rollback,
+                snapshot=session_snapshot,
+                verifier_spec=verifier_spec,
+                verifier_specs=ctx.verifier_specs,
+                sandbox_config=verifier_sandbox,
+                require_modification=ctx.require_modification,
+            )
+
+        raw_result = _build_terminal_raw_result(
+            ctx,
+            term_result,
             adapted_provider,
-            max_turns=max_turns,
-            approval_mode=ctx.approval_mode,
-            execution_approval=term_approval_callback,
-            auto_approved_for_eval=auto_approved_for_eval,
-            on_step=on_step_callback,
-            execution_scope=ctx.execution_scope,
-            rollback_on_failure=effective_rollback,
-            snapshot=session_snapshot,
-            verifier_spec=verifier_spec,
-            verifier_specs=ctx.verifier_specs,
-            sandbox_config=verifier_sandbox,
-            require_modification=ctx.require_modification,
-        )
-    else:
-        term_result = run_terminal_session(
-            ctx.task,
-            ctx.workspace,
-            adapted_provider,
-            max_turns=max_turns,
-            approval_mode=ctx.approval_mode,
-            execution_approval=term_approval_callback,
-            auto_approved_for_eval=auto_approved_for_eval,
-            on_step=on_step_callback,
-            execution_scope=ctx.execution_scope,
-            rollback_on_failure=effective_rollback,
-            snapshot=session_snapshot,
-            verifier_spec=verifier_spec,
-            verifier_specs=ctx.verifier_specs,
-            sandbox_config=verifier_sandbox,
-            require_modification=ctx.require_modification,
+            resume,
+            auto_approved_for_eval,
+            effective_phased,
         )
 
-    raw_result = _build_terminal_raw_result(
-        ctx,
-        term_result,
-        adapted_provider,
-        resume,
-        auto_approved_for_eval,
-        effective_phased,
-    )
+        verified = _verify_terminal_candidate(raw_result, ctx, verifier_sandbox, session_snapshot)
 
-    verified = _verify_terminal_candidate(raw_result, ctx, verifier_sandbox, session_snapshot)
-
-    _finalize_terminal_evidence(verified, ctx.workspace)
+        _finalize_terminal_evidence(verified, ctx.workspace)
+    finally:
+        cleanup_workspace_sandbox(ctx.workspace)
     try:
         from onecode.kernel.checkpoint import write_global_wal
         write_global_wal(ctx.model_context, verified)

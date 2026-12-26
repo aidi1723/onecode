@@ -1,5 +1,5 @@
 import signal
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 import os
 import sys
@@ -530,6 +530,7 @@ def _run_command(
     on_output: Any | None = None,
     *,
     read_only_workspace: bool = False,
+    sandbox_config: Any | None = None,
 ) -> tuple[int, str, str]:
     from onecode.kernel.verifier import logical_unittest_command
 
@@ -558,13 +559,20 @@ def _run_command(
         if timeout_seconds < 1:
             raise subprocess.TimeoutExpired(argv, timeout_seconds)
         from onecode.kernel import sandbox as sandbox_runtime
-        config = sandbox_runtime.with_runnable_image(
-            sandbox_runtime.SandboxConfig(
+        if sandbox_config is not None:
+            base_cfg = replace(
+                sandbox_config,
                 workspace=workspace,
                 timeout_seconds=int(timeout_seconds),
                 workspace_read_only=read_only_workspace,
             )
-        )
+        else:
+            base_cfg = sandbox_runtime.SandboxConfig(
+                workspace=workspace,
+                timeout_seconds=int(timeout_seconds),
+                workspace_read_only=read_only_workspace,
+            )
+        config = sandbox_runtime.with_runnable_image(base_cfg)
         if sandbox_runtime.image_platform_mismatch(config.image):
             return 1, "", "image_platform_mismatch"
         record_command_environment('docker', {
@@ -610,12 +618,17 @@ def _run_command(
         )
         try:
             out, err = proc.communicate(timeout=timeout_seconds)
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
             try:
                 os.killpg(proc.pid, signal.SIGKILL)
             except OSError:
                 pass
-            proc.communicate()
+            try:
+                out, err = proc.communicate()
+            except OSError:
+                out, err = "", ""
+            exc.output = out.encode("utf-8", errors="replace") if isinstance(out, str) else out
+            exc.stderr = err.encode("utf-8", errors="replace") if isinstance(err, str) else err
             raise
         return proc.returncode, out, err
 
@@ -651,6 +664,7 @@ class RunCommandTool(ToolDefinition):
         *,
         read_only_workspace: bool = False,
         deadline: float | None = None,
+        sandbox_config: Any | None = None,
     ) -> dict[str, Any]:
         action = self.plan_action(params)
         from onecode.kernel.model_budget import current_model_budget
@@ -680,17 +694,24 @@ class RunCommandTool(ToolDefinition):
                     timeout_seconds,
                     on_output=emit if on_output is not None else None,
                     read_only_workspace=read_only_workspace,
+                    sandbox_config=sandbox_config,
                 )
-        except subprocess.TimeoutExpired:
+        except subprocess.TimeoutExpired as exc:
+            raw_out = exc.stdout if isinstance(exc.stdout, (str, bytes)) else ""
+            raw_err = exc.stderr if isinstance(exc.stderr, (str, bytes)) else ""
+            partial_out = raw_out.decode("utf-8", errors="replace") if isinstance(raw_out, bytes) else str(raw_out)
+            partial_err = raw_err.decode("utf-8", errors="replace") if isinstance(raw_err, bytes) else str(raw_err)
+            partial_out = redact_sensitive_text(partial_out, sensitive_values=sensitive_values)
+            partial_err = redact_sensitive_text(partial_err, sensitive_values=sensitive_values)
             return {
                 "status": "halted",
                 "reason": "command_timeout",
                 "environment_id": execution_identity.get("environment_id", ""),
                 "argv": argv,
                 "returncode": None,
-                "stdout": "",
-                "stderr": "",
-                "truncated": False,
+                "stdout": partial_out[-100_000:],
+                "stderr": partial_err[-100_000:],
+                "truncated": len(partial_out) > 100_000 or len(partial_err) > 100_000,
             }
         stdout = redact_sensitive_text(stdout, sensitive_values=sensitive_values)
         stderr = redact_sensitive_text(stderr, sensitive_values=sensitive_values)
@@ -704,7 +725,7 @@ class RunCommandTool(ToolDefinition):
                 "status": "halted",
                 "reason": "image_platform_mismatch",
             }
-        return {
+        result: dict[str, Any] = {
             "argv": argv,
             "returncode": returncode,
             "environment_id": execution_identity.get("environment_id", ""),
@@ -712,6 +733,15 @@ class RunCommandTool(ToolDefinition):
             "stderr": stderr[-100_000:],
             "truncated": len(stdout) > 100_000 or len(stderr) > 100_000,
         }
+        if returncode != 0:
+            from onecode.kernel.sandbox import container_executable_missing
+
+            missing_bin = container_executable_missing(stderr)
+            if missing_bin is not None:
+                result["status"] = "error"
+                result["reason"] = "tool_not_found"
+                result["missing_executable"] = missing_bin
+        return result
 
 
 class ToolRegistry:

@@ -958,11 +958,18 @@ def _append_execution_history(
 
 def _append_fault_localization_hints(session: Any, sections: list[str]) -> None:
     """Append bounded AST symbol localization hints for recent stderr/stdout."""
+    import re
+
     recent_errs = "\n".join(
         s.observation.stderr + "\n" + s.observation.stdout
         for s in session.steps[-3:]
     )
     if not recent_errs:
+        return
+    if not re.search(
+        r'Traceback|File "|Error:|Exception:|AssertionError|\bFAILED\b|\bFAIL:|panic:|error\[E\d+\]|:\d+:',
+        recent_errs,
+    ):
         return
     if session._symbol_index is None:
         session._symbol_index = WorkspaceSymbolIndex(session.workspace)
@@ -981,6 +988,22 @@ def _append_fault_localization_hints(session: Any, sections: list[str]) -> None:
                 f"(lines {loc.line_start}-{loc.line_end}, confidence {loc.confidence:.2f}). Reason: {loc.reason}"
             )
 
+def _has_pytest_config(workspace: Path) -> bool:
+    if any((workspace / rel).is_file() for rel in ("pytest.ini", "conftest.py", "tests/conftest.py")):
+        return True
+    for cfg in ("pyproject.toml", "setup.cfg", "tox.ini"):
+        path = workspace / cfg
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8", errors="ignore")[:65536].lower()
+        except OSError:
+            continue
+        if "[tool.pytest" in text or "[pytest]" in text:
+            return True
+    return False
+
+
 def _prompt_command_example(session: Any) -> str:
     """Choose an example that reflects the scope and declared contracts."""
     read_only = session.execution_scope == ExecutionScope.READ_ONLY
@@ -995,7 +1018,7 @@ def _prompt_command_example(session: Any) -> str:
         cmd_example = json.dumps(list(session.verifier_spec.command))
     elif use_unittest_cmd:
         cmd_example = '["python3", "-m", "unittest", "discover", "-s", "tests"]'
-    elif "pytest" in session.unavailable_runners or not discovered_tests:
+    elif "pytest" in session.unavailable_runners or not discovered_tests or not _has_pytest_config(session.workspace):
         cmd_example = '["<available validation command>", "<explicit scope arguments>"]'
     else:
         cmd_example = '["pytest", "-k", "..."]'

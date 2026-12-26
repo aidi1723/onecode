@@ -124,7 +124,7 @@ _SNAPSHOT_MAX_FILE_BYTES = 2 * 1024 * 1024
 
 _SNAPSHOT_MAX_TOTAL_BYTES = 32 * 1024 * 1024
 
-_SNAPSHOT_MAX_ENTRIES = 20000
+_SNAPSHOT_MAX_ENTRIES = 100000
 
 def _workspace_snapshot_paths(workspace: Path, opaque_directories: set[str] | None = None) -> Iterator[Path]:
     """Use the same scope for capture and cleanup, without traversing symlinks."""

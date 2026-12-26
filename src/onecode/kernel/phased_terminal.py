@@ -140,7 +140,7 @@ def _format_phase1_task(task: str, plan_turns: int) -> str:
         f"[PHASE 1: INVESTIGATION & ROOT-CAUSE ANALYSIS (BUDGET: {plan_turns} TURNS)]\n\n"
         f"USER TASK:\n{task}\n\n"
         "PHASE 1 DIRECTIVES:\n"
-        "1. Inspect the codebase using 'locate_symbol', 'read_file', and permitted read-only shell commands (git status, git diff, git log, git show, ls, cat, grep, rg, head, tail, wc). Runtime test execution happens in Phase 2.\n"
+        "1. Inspect the codebase using 'locate_symbol', 'read_file', and permitted read-only shell commands (git status, git diff, git log, git show, ls, cat, grep, head, tail, wc; use rg only if installed). Runtime test execution happens in Phase 2.\n"
         "2. Locate the bug and identify the exact files, symbols, and contracts to modify.\n"
         "3. DO NOT write or modify test files (tests are immutable across all languages).\n"
         "4. Focus on diagnosis and repair strategy. Do not apply patches in Phase 1.\n"
@@ -417,6 +417,10 @@ def _assemble_phased_result(
         "sandbox_denied": bool(
             phase1_result.get("sandbox_denied", False) or phase2_result.get("sandbox_denied", False)
         ),
+        "unavailable_runners": sorted(
+            set(phase1_result.get("unavailable_runners") or ())
+            | set(phase2_result.get("unavailable_runners") or ())
+        ),
         "command_modified_files": list(phase2_result.get("command_modified_files", [])),
         "provider_retries": int(phase1_result.get("provider_retries", 0))
         + int(phase2_result.get("provider_retries", 0)),
@@ -443,14 +447,15 @@ def _assemble_phased_result(
         result_dict["baseline_handoff"] = phase2_result["baseline_handoff"]
     elif "baseline_handoff" in phase1_result:
         result_dict["baseline_handoff"] = phase1_result["baseline_handoff"]
-    for key in ("milestones_total", "milestones_completed", "milestones"):
+    for key in ("milestones_total", "milestones_completed", "milestones", "pre_rollback_modified_files", "pre_rollback_summary"):
         if key in phase2_result:
             result_dict[key] = phase2_result[key]
     return result_dict
 
 
 _MILESTONE_AUTO_MIN_FILES = 5
-_MILESTONE_AUTO_MIN_BYTES = 24_000
+_MILESTONE_AUTO_MIN_FILES_WITH_BYTES = 4
+_MILESTONE_AUTO_MIN_BYTES = 64_000
 
 
 def _should_use_milestones(
@@ -465,11 +470,13 @@ def _should_use_milestones(
         return False
     if explicit_env in {"1", "true", "yes", "on"}:
         return True
-    if remaining_turns < 3 * len(milestones):
+    if remaining_turns < 4 * len(milestones):
         return False
     unique_files = {rel for ms in milestones for rel in ms.target_files}
     if len(unique_files) >= _MILESTONE_AUTO_MIN_FILES:
         return True
+    if len(unique_files) < _MILESTONE_AUTO_MIN_FILES_WITH_BYTES:
+        return False
     total_bytes = 0
     for rel in unique_files:
         try:
@@ -496,6 +503,8 @@ def _merge_milestone_results(
     *,
     authoritative_net_modified: list[str] | None = None,
     rollback_info: dict[str, Any] | None = None,
+    pre_rollback_modified_files: list[str] | None = None,
+    pre_rollback_summary: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     last = milestone_results[-1]
     combined_steps: list[dict[str, Any]] = []
@@ -529,7 +538,10 @@ def _merge_milestone_results(
         "blocked_approvals_count": sum(int(r.get("blocked_approvals_count", 0)) for r in milestone_results),
         "provider_retries": sum(int(r.get("provider_retries", 0)) for r in milestone_results),
         "sandbox_denied": any(bool(r.get("sandbox_denied", False)) for r in milestone_results),
-        "command_modified_files": cmd_modified,
+        "unavailable_runners": sorted({
+            str(item) for r in milestone_results for item in (r.get("unavailable_runners") or ())
+        }),
+        "command_modified_files": [] if rollback_info is not None else cmd_modified,
         "rule_telemetry": merged_telemetry,
         "milestones_total": total_milestones,
         "milestones_completed": sum(1 for r in milestone_records if r.get("status") == "completed"),
@@ -541,6 +553,13 @@ def _merge_milestone_results(
         merged["hard_gate_rollbacks"] = hard_rollbacks
     if rollback_info is not None:
         merged["rollback"] = rollback_info
+        merged["verifier_passed"] = False
+        merged["local_verification_passed"] = False
+        merged.pop("verifier_receipt", None)
+    if pre_rollback_modified_files:
+        merged["pre_rollback_modified_files"] = list(pre_rollback_modified_files)
+    if pre_rollback_summary:
+        merged["pre_rollback_summary"] = dict(pre_rollback_summary)
     return merged
 
 
@@ -572,6 +591,27 @@ def _skip_covered_milestones(
     return next_idx
 
 
+def _capture_milestone_rollback(
+    workspace: Path,
+    baseline_source_hashes: dict[str, str],
+    active_snapshot: WorkspaceSnapshot,
+    initial_test_bytes: dict[str, bytes],
+    initial_test_hashes: dict[str, str],
+) -> tuple[dict[str, Any], list[str] | None, dict[str, Any] | None]:
+    pre_rb_files: list[str] | None = None
+    pre_rb_summary: dict[str, Any] | None = None
+    try:
+        pre_hashes_now, _ = snapshot_source_observations(workspace)
+        pre_rb_files = _diff_source_hashes(baseline_source_hashes, pre_hashes_now)
+        pre_rb_summary = active_snapshot.capture_pre_rollback_summary()
+        if not pre_rb_files:
+            pre_rb_files = list(pre_rb_summary.get("modified_files") or [])
+    except (OSError, ValueError):
+        pass
+    _restore_workspace_test_files(workspace, initial_test_bytes, initial_test_hashes)
+    return active_snapshot.rollback(), pre_rb_files, pre_rb_summary
+
+
 def _run_milestone_phase2(
     *,
     task: str,
@@ -596,6 +636,8 @@ def _run_milestone_phase2(
     test_command_policy: TestCommandPolicyState,
     output_recovery_state: OutputRecoveryState,
     runtime_budget: ModelRuntimeBudget | None,
+    initial_unavailable_runners: set[str] | None = None,
+    initial_sandbox_denied: bool = False,
 ) -> dict[str, Any]:
     active_snapshot = (
         snapshot
@@ -606,6 +648,8 @@ def _run_milestone_phase2(
     initial_test_hashes, initial_test_bytes = snapshot_protected_tests(workspace)
     turns_left = remaining_turns
     step_offset = phase1_step_count
+    known_unavailable = set(initial_unavailable_runners or ())
+    known_sandbox_denied = bool(initial_sandbox_denied)
     milestone_results: list[dict[str, Any]] = []
     milestone_records: list[dict[str, Any]] = []
     total = len(milestones)
@@ -659,7 +703,13 @@ def _run_milestone_phase2(
             allow_budget_extension=False,
             runtime_budget=runtime_budget,
             milestone_intermediate=(not is_final),
+            baseline_source_hashes=baseline_source_hashes if is_final else None,
+            turn_index_offset=step_offset,
+            initial_unavailable_runners=known_unavailable,
+            initial_sandbox_denied=known_sandbox_denied,
         )
+        known_unavailable.update(str(x) for x in (ms_result.get("unavailable_runners") or ()))
+        known_sandbox_denied = known_sandbox_denied or bool(ms_result.get("sandbox_denied", False))
         ms_steps = list(ms_result.get("steps", []))
         turns_used = len(ms_steps)
         turns_left = max(0, turns_left - turns_used)
@@ -707,17 +757,18 @@ def _run_milestone_phase2(
 
     final_status = milestone_results[-1].get("status", "halted")
     rollback_info: dict[str, Any] | None = None
+    pre_rb_files: list[str] | None = None
+    pre_rb_summary: dict[str, Any] | None = None
     if final_status != "completed" and rollback_on_failure and active_snapshot is not None:
-        _restore_workspace_test_files(workspace, initial_test_bytes, initial_test_hashes)
-        rollback_info = active_snapshot.rollback()
+        rollback_info, pre_rb_files, pre_rb_summary = _capture_milestone_rollback(
+            workspace, baseline_source_hashes, active_snapshot, initial_test_bytes, initial_test_hashes,
+        )
     final_source_hashes, _ = snapshot_source_observations(workspace)
     authoritative_net = _diff_source_hashes(baseline_source_hashes, final_source_hashes)
     return _merge_milestone_results(
-        milestone_results,
-        milestone_records,
-        total,
-        authoritative_net_modified=authoritative_net,
-        rollback_info=rollback_info,
+        milestone_results, milestone_records, total,
+        authoritative_net_modified=authoritative_net, rollback_info=rollback_info,
+        pre_rollback_modified_files=pre_rb_files, pre_rollback_summary=pre_rb_summary,
     )
 
 
@@ -760,6 +811,8 @@ def _run_phase2_dispatch(
         if execution_scope != "read_only"
         else ()
     )
+    p1_unavailable = set(str(x) for x in (phase1_result.get("unavailable_runners") or ()))
+    p1_sandbox_denied = bool(phase1_result.get("sandbox_denied", False))
     if _should_use_milestones(milestones, workspace, remaining_turns):
         return _run_milestone_phase2(
             task=task,
@@ -784,6 +837,8 @@ def _run_phase2_dispatch(
             test_command_policy=test_command_policy,
             output_recovery_state=output_recovery_state,
             runtime_budget=runtime_budget,
+            initial_unavailable_runners=p1_unavailable,
+            initial_sandbox_denied=p1_sandbox_denied,
         )
 
     phase2_task = _format_phase2_task(task, plan_summary)
@@ -820,6 +875,9 @@ def _run_phase2_dispatch(
         output_recovery_state=output_recovery_state,
         allow_budget_extension=False,
         runtime_budget=runtime_budget,
+        turn_index_offset=phase1_step_count,
+        initial_unavailable_runners=p1_unavailable,
+        initial_sandbox_denied=p1_sandbox_denied,
     )
 
 
@@ -894,62 +952,68 @@ def run_phased_terminal_session(
         if on_step is not None:
             on_step(step)
 
-    phase1_result = run_terminal_session(
-        phase1_task,
-        workspace,
-        provider,
-        max_turns=phase1_max,
-        require_modification=False,
-        approval_mode="strict",
-        execution_approval=phase1_approval if execution_approval is not None else None,
-        auto_approved_for_eval=auto_approved_for_eval or approval_mode != "strict",
-        on_step=phase1_on_step,
-        execution_scope="read_only",
-        snapshot=snapshot,
-        test_command_policy=test_command_policy,
-        output_recovery_state=output_recovery_state,
-        allow_budget_extension=False,
-        runtime_budget=runtime_budget,
-    )
+    from onecode.kernel.sandbox import cleanup_workspace_sandbox
 
-    p1_reason = phase1_result.get("reason", "")
-    if phase1_result.get('status') != 'completed' and p1_reason != 'turn_limit_exhausted':
-        return phase1_result
+    try:
+        phase1_result = run_terminal_session(
+            phase1_task,
+            workspace,
+            provider,
+            max_turns=phase1_max,
+            require_modification=False,
+            approval_mode="strict",
+            execution_approval=phase1_approval if execution_approval is not None else None,
+            auto_approved_for_eval=auto_approved_for_eval or approval_mode != "strict",
+            on_step=phase1_on_step,
+            execution_scope="read_only",
+            snapshot=snapshot,
+            sandbox_config=sandbox_config,
+            test_command_policy=test_command_policy,
+            output_recovery_state=output_recovery_state,
+            allow_budget_extension=False,
+            runtime_budget=runtime_budget,
+        )
 
-    plan_summary = _extract_plan_summary(phase1_result, workspace=workspace)
-    p1_steps = list(phase1_result.get("steps", []))
-    remaining_turns = effective_max_turns - len(p1_steps)
-    if remaining_turns < 1:
-        return phase1_result
+        p1_reason = phase1_result.get("reason", "")
+        if phase1_result.get('status') != 'completed' and p1_reason != 'turn_limit_exhausted':
+            return phase1_result
 
-    phase2_result = _run_phase2_dispatch(
-        task=task,
-        plan_summary=plan_summary,
-        phase1_result=phase1_result,
-        p1_steps=p1_steps,
-        workspace=workspace,
-        provider=provider,
-        remaining_turns=remaining_turns,
-        require_modification=require_modification,
-        approval_mode=approval_mode,
-        execution_approval=execution_approval,
-        auto_approved_for_eval=auto_approved_for_eval,
-        on_step=on_step,
-        execution_scope=execution_scope,
-        rollback_on_failure=rollback_on_failure,
-        snapshot=snapshot,
-        verifier_spec=verifier_spec,
-        verifier_specs=verifier_specs,
-        sandbox_config=sandbox_config,
-        test_command_policy=test_command_policy,
-        output_recovery_state=output_recovery_state,
-        runtime_budget=runtime_budget,
-    )
-    return _assemble_phased_result(
-        p1_steps=p1_steps,
-        phase1_result=phase1_result,
-        phase2_result=phase2_result,
-        plan_summary=plan_summary,
-        approval_mode=approval_mode,
-        auto_approved_for_eval=auto_approved_for_eval,
-    )
+        plan_summary = _extract_plan_summary(phase1_result, workspace=workspace)
+        p1_steps = list(phase1_result.get("steps", []))
+        remaining_turns = effective_max_turns - len(p1_steps)
+        if remaining_turns < 1:
+            return phase1_result
+
+        phase2_result = _run_phase2_dispatch(
+            task=task,
+            plan_summary=plan_summary,
+            phase1_result=phase1_result,
+            p1_steps=p1_steps,
+            workspace=workspace,
+            provider=provider,
+            remaining_turns=remaining_turns,
+            require_modification=require_modification,
+            approval_mode=approval_mode,
+            execution_approval=execution_approval,
+            auto_approved_for_eval=auto_approved_for_eval,
+            on_step=on_step,
+            execution_scope=execution_scope,
+            rollback_on_failure=rollback_on_failure,
+            snapshot=snapshot,
+            verifier_spec=verifier_spec,
+            verifier_specs=verifier_specs,
+            sandbox_config=sandbox_config,
+            test_command_policy=test_command_policy,
+            output_recovery_state=output_recovery_state,
+            runtime_budget=runtime_budget,
+        )
+        return _assemble_phased_result(
+            p1_steps=p1_steps,
+            phase1_result=phase1_result,
+            phase2_result=phase2_result,
+            plan_summary=plan_summary,
+            approval_mode=approval_mode,
+            auto_approved_for_eval=auto_approved_for_eval,
+        )
+    finally:
+        cleanup_workspace_sandbox(workspace)

@@ -62,9 +62,25 @@ def _read_file_excerpt(target: Path, path: str, start_line: int | None, end_line
     numbered = [f"{i + start:4d} | {line}" for i, line in enumerate(selected)]
     return f"## {path} (lines {start}-{end} of {total_lines})\n" + "\n".join(numbered)
 
-def _read_file_snapshot(target: Path, path: str, start_line: int | None, end_line: int | None) -> tuple[int, int, int, str, str]:
+MAX_SINGLE_READ_FILE_BYTES = 4 * 1024 * 1024
+
+
+def _read_file_snapshot(
+    target: Path,
+    path: str,
+    start_line: int | None,
+    end_line: int | None,
+    *,
+    workspace_root: Path | None = None,
+) -> tuple[int, int, int, str, str]:
     """Bind text, range and content identity to one filesystem read."""
-    raw = target.read_bytes()
+    if workspace_root is not None:
+        with PathGuard.open_contained(target, workspace_root) as handle:
+            raw = handle.read(MAX_SINGLE_READ_FILE_BYTES + 1)
+    else:
+        raw = target.read_bytes()
+    if len(raw) > MAX_SINGLE_READ_FILE_BYTES:
+        raise ValueError(f"file exceeds {MAX_SINGLE_READ_FILE_BYTES} byte read limit")
     lines = raw.decode("utf-8").splitlines()
     total = len(lines)
     start = max(1, start_line or 1)

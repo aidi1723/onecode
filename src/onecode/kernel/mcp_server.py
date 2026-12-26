@@ -333,11 +333,14 @@ def _verify(workspace: Path, verifier: str | None = None) -> dict[str, Any]:
             "stderr_tail": checked.stderr_tail[-1000:],
             "workspace": str(workspace),
         }
-    from onecode.kernel.native_verifiers import detect_default_workspace_verifier
+    from onecode.kernel.native_verifiers import (
+        detect_default_workspace_verifier,
+        should_fallback_to_python_unittest,
+    )
 
     default_spec = detect_default_workspace_verifier(workspace, timeout_ms=60_000)
     if default_spec is None:
-        if not (workspace / "tests").is_dir():
+        if not should_fallback_to_python_unittest(workspace):
             return {"status": "skipped", "reason": "tests_absent", "workspace": str(workspace)}
         default_spec = VerifierSpec(
             id="python-unittest",

@@ -213,7 +213,10 @@ def format_verifiers_markdown(workspace: Path) -> str:
 
 
 def format_verify_markdown(workspace: Path, verifier_arg: str) -> str:
-    from onecode.kernel.native_verifiers import detect_default_workspace_verifier
+    from onecode.kernel.native_verifiers import (
+        detect_default_workspace_verifier,
+        should_fallback_to_python_unittest,
+    )
     from onecode.kernel.sandbox import SandboxConfig
     from onecode.kernel.verifier import resolve_verifier_specs, run_verifier
 
@@ -230,7 +233,7 @@ def format_verify_markdown(workspace: Path, verifier_arg: str) -> str:
         detected = detect_default_workspace_verifier(workspace, timeout_ms=60_000)
         if detected is not None:
             spec = detected
-        elif (workspace / "tests").is_dir():
+        elif should_fallback_to_python_unittest(workspace):
             try:
                 specs = resolve_verifier_specs(workspace, "python-unittest")
             except ValueError as exc:

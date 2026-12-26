@@ -22,11 +22,15 @@ from onecode.kernel.terminal_observations import (
 
 def phase_alignment(investigation: list[Any], implementation: list[Any]) -> dict[str, Any]:
     inspected = _extract_phase1_inspected_files(investigation)
-    patched = {
-        strip_relative_prefix(fields["path"])
-        for fields in map(_extract_step_fields, implementation)
-        if fields["action_type"] in {"patch", "write_file"} and fields["path"]
-    }
+    patched: set[str] = set()
+    for fields in map(_extract_step_fields, implementation):
+        if fields["action_type"] not in {"patch", "write_file"} or fields["status"] != "ok":
+            continue
+        paths = fields.get("action_paths") or ((fields["path"],) if fields["path"] else ())
+        for rel in paths:
+            cleaned = strip_relative_prefix(str(rel))
+            if cleaned:
+                patched.add(cleaned)
     score = 0.0
     relation = "peer_support"
     if patched and inspected:

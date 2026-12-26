@@ -19,7 +19,7 @@ import logging
 import os
 from pathlib import Path
 import time  # noqa: F401
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 from onecode.kernel.model_shared import protected_python_files
 from onecode.kernel.path_identity import strip_relative_prefix
@@ -399,9 +399,15 @@ def _revalidate_terminal_action(action: TerminalAction) -> TerminalAction:
             raw_action.pop(optional_key, None)
     return TerminalAction.from_dict(raw_action)
 
-def _blocking_failure_finish_observation(blocking_failures: Sequence[TerminalStep]) -> TerminalObservation:
+def _blocking_failure_finish_observation(
+    blocking_failures: Sequence[TerminalStep],
+    *,
+    turn_offset: int = 0,
+) -> TerminalObservation:
     """Format an actionable finish error naming the exact unresolved steps."""
     labels = []
+    has_timeout = False
+    has_syntax_or_pickle = False
     for step in blocking_failures[:4]:
         if step.action.command:
             raw_label = " ".join((Path(step.action.command[0]).name, *step.action.command[1:]))
@@ -410,15 +416,31 @@ def _blocking_failure_finish_observation(blocking_failures: Sequence[TerminalSte
         raw_label = raw_label.replace("\n", " ")
         if len(raw_label) > 120:
             raw_label = raw_label[:117] + "..."
-        labels.append(f"T{step.turn_index} ({raw_label})")
+        labels.append(f"T{step.turn_index + turn_offset} ({raw_label})")
+        if step.observation.reason == "command_timeout":
+            has_timeout = True
+        err_text = f"{step.observation.stdout}\n{step.observation.stderr}"
+        if "cannot pickle" in err_text or "SyntaxError:" in err_text or "unrecognized arguments" in err_text:
+            has_syntax_or_pickle = True
     extra = f" (+{len(blocking_failures) - 4} more)" if len(blocking_failures) > 4 else ""
-    return TerminalObservation(
-        action_type="finish", status="error", reason="failing_verification_tests",
-        stderr=(
-            f"Cannot finish: unresolved failure(s) [{', '.join(labels)}{extra}]. "
+    if has_timeout:
+        guidance = (
+            "Narrow the test scope (e.g. target a single test file/module or add filters) using the same runner family "
+            "instead of repeating the full timed-out command."
+        )
+    elif has_syntax_or_pickle:
+        guidance = (
+            "Fix the invocation or runner arguments (e.g. serialize with --parallel=1 or correct CLI/script syntax) "
+            "and run a targeted passing verification command before finishing."
+        )
+    else:
+        guidance = (
             "Re-run the matching passing verification command directly (avoid bash -lc/pipe wrappers) "
             "or apply a targeted fix before finishing; unrelated successful commands and empty patches do not resolve it."
-        ),
+        )
+    return TerminalObservation(
+        action_type="finish", status="error", reason="failing_verification_tests",
+        stderr=f"Cannot finish: unresolved failure(s) [{', '.join(labels)}{extra}]. {guidance}",
     )
 
 
@@ -448,10 +470,16 @@ class TerminalSession:
         output_recovery_state: OutputRecoveryState | None = None,
         baseline_verification: VerificationRun | None = None,
         milestone_intermediate: bool = False,
+        baseline_source_hashes: Mapping[str, str] | None = None,
+        turn_index_offset: int = 0,
+        initial_unavailable_runners: Sequence[str] | set[str] | frozenset[str] | None = None,
+        initial_sandbox_denied: bool = False,
     ) -> None:
         self.workspace = workspace.resolve()
         self.task = task
+        self.sandbox_config = sandbox_config
         self.milestone_intermediate = bool(milestone_intermediate)
+        self.turn_index_offset = max(0, int(turn_index_offset))
         self.protected_files: frozenset[str] = frozenset(protected_python_files(task))
         self.protected_file_blocks = 0
         self._unmodified_finish_attempts = 0
@@ -464,11 +492,7 @@ class TerminalSession:
         self.approval_mode = approval_mode
         self.execution_approval = execution_approval
         self.auto_approved_for_eval = auto_approved_for_eval
-        self.execution_scope = (
-            ExecutionScope(execution_scope)
-            if isinstance(execution_scope, str)
-            else execution_scope
-        )
+        self.execution_scope = ExecutionScope(execution_scope) if isinstance(execution_scope, str) else execution_scope
         from onecode.kernel.terminal_acceptance import ExplicitVerifierGate
 
         self.verifier_specs = verifier_specs
@@ -476,13 +500,9 @@ class TerminalSession:
             self.workspace, verifier_specs, sandbox_config,
             read_only=self.execution_scope == ExecutionScope.READ_ONLY,
         ) if verifier_specs is not None else None)
-        self.require_modification = (
-            self.execution_scope != ExecutionScope.READ_ONLY if require_modification is None else require_modification
-        )
+        self.require_modification = (self.execution_scope != ExecutionScope.READ_ONLY if require_modification is None else require_modification)
         self.rollback_on_failure = rollback_on_failure
-        self.hard_gate_rollback: bool = (
-            bool(rollback_on_failure) if hard_gate_rollback is None else bool(hard_gate_rollback)
-        )
+        self.hard_gate_rollback: bool = bool(rollback_on_failure) if hard_gate_rollback is None else bool(hard_gate_rollback)
         self.active_posture: str = "patch"
         self.hard_gate_rollbacks: list[dict[str, Any]] = []
         self.snapshot = snapshot if snapshot is not None else WorkspaceSnapshot(self.workspace)
@@ -520,8 +540,8 @@ class TerminalSession:
         # Environment capability, learned once from a denial. This is a property
         # of the host, not of the workspace, so nothing a write does may clear
         # it - see _reset_stall_memory.
-        self.sandbox_denied: bool = False
-        self.unavailable_runners: set[str] = set()
+        self.sandbox_denied: bool = bool(initial_sandbox_denied)
+        self.unavailable_runners: set[str] = set(initial_unavailable_runners or ())
         self.provider_retry_count: int = 0
         self._request_planning: dict[str, Any] = {}
         self.output_recovery_state = output_recovery_state if output_recovery_state is not None else OutputRecoveryState()
@@ -532,7 +552,7 @@ class TerminalSession:
         self._owned_content_hashes: dict[str, str | None] = {}
         self._candidate_restore_error = False
         self._command_reconciliation_error = False
-        self._initial_source_hashes = _snapshot_non_test_hashes(self.workspace)
+        self._initial_source_hashes = dict(baseline_source_hashes) if baseline_source_hashes is not None else _snapshot_non_test_hashes(self.workspace)
         self.last_command_mod_turn: int | None = None
         self.initial_test_bytes: dict[str, bytes] = {}
         self.phase1_inspected_files: set[str] = {
@@ -698,7 +718,7 @@ class TerminalSession:
             primary_failure = _post_edit_operation_failure(unresolved_steps)
             if primary_failure is not None:
                 blocking_failures = _post_edit_operation_failures(unresolved_steps) or [primary_failure]
-                return _blocking_failure_finish_observation(blocking_failures)
+                return _blocking_failure_finish_observation(blocking_failures, turn_offset=self.turn_index_offset)
             if (
                 is_governance_enabled() and self._pending_regime_shift_recheck
                 and not self.sandbox_denied
@@ -1390,6 +1410,7 @@ def _finalize_terminal_session(session: TerminalSession, res: dict[str, Any], *,
     if shadow_enabled:
         res["long_task_shadow"] = long_task_shadow
     res["sandbox_denied"] = bool(session.sandbox_denied)
+    res["unavailable_runners"] = sorted(session.unavailable_runners)
     res["verifier_passed"] = bool(verifier_passed)
     res['local_verification_passed'] = bool(session._evidence_state['total'] > 0
                                           and session._evidence_state['passed'] == session._evidence_state['total'])
@@ -1413,6 +1434,15 @@ def _finalize_terminal_session(session: TerminalSession, res: dict[str, Any], *,
     except ModelResourceBudgetExceeded as exc:
         res.update(status='halted', reason='resource_budget_exceeded', error=str(exc))
     if rollback_on_failure and res.get('status') != 'completed':
+        try:
+            pre_rb = session.snapshot.capture_pre_rollback_summary()
+            pre_net = sorted(_net_modified_paths(session))
+            pre_files = pre_net or list(pre_rb.get("modified_files") or [])
+            if pre_files:
+                res["pre_rollback_modified_files"] = pre_files
+                res["pre_rollback_summary"] = pre_rb
+        except (OSError, ValueError):
+            pass
         try:
             res['rollback'] = session.rollback()
         except (OSError, ValueError) as exc:
@@ -1499,6 +1529,10 @@ def run_terminal_session(
     runtime_budget: ModelRuntimeBudget | None = None,
     allow_budget_extension: bool = True,
     milestone_intermediate: bool = False,
+    baseline_source_hashes: Mapping[str, str] | None = None,
+    turn_index_offset: int = 0,
+    initial_unavailable_runners: Sequence[str] | set[str] | frozenset[str] | None = None,
+    initial_sandbox_denied: bool = False,
 ) -> dict[str, Any]:
     """Runs a multi-turn open-ended terminal exploration loop until finish or turn exhaustion."""
     from onecode.kernel.terminal_prompt_projection import confirmed_prompt_delivery
@@ -1509,25 +1543,17 @@ def run_terminal_session(
     )
     try:
         session = TerminalSession(
-            workspace,
-            task,
-            max_turns=effective_max_turns,
-            require_modification=require_modification,
-            approval_mode=approval_mode,
-            execution_approval=execution_approval,
-            auto_approved_for_eval=auto_approved_for_eval,
-            execution_scope=execution_scope,
-            rollback_on_failure=rollback_on_failure,
-            hard_gate_rollback=hard_gate_rollback,
-            snapshot=snapshot,
-                phase1_inspected_files=phase1_inspected_files,
-            verifier_spec=verifier_spec,
-            verifier_specs=verifier_specs,
-            sandbox_config=sandbox_config,
-            test_command_policy=test_command_policy,
-            output_recovery_state=output_recovery_state,
-            baseline_verification=baseline_verification,
-            milestone_intermediate=milestone_intermediate,
+            workspace, task, max_turns=effective_max_turns, require_modification=require_modification,
+            approval_mode=approval_mode, execution_approval=execution_approval,
+            auto_approved_for_eval=auto_approved_for_eval, execution_scope=execution_scope,
+            rollback_on_failure=rollback_on_failure, hard_gate_rollback=hard_gate_rollback,
+            snapshot=snapshot, phase1_inspected_files=phase1_inspected_files,
+            verifier_spec=verifier_spec, verifier_specs=verifier_specs, sandbox_config=sandbox_config,
+            test_command_policy=test_command_policy, output_recovery_state=output_recovery_state,
+            baseline_verification=baseline_verification, milestone_intermediate=milestone_intermediate,
+            baseline_source_hashes=baseline_source_hashes, turn_index_offset=turn_index_offset,
+            initial_unavailable_runners=initial_unavailable_runners,
+            initial_sandbox_denied=initial_sandbox_denied,
         )
     except (OSError, ValueError) as exc:
         init_budget = current_model_budget()

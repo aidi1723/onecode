@@ -164,10 +164,15 @@ def _action_and_rule_blocks(session: Any, read_only: bool) -> list[ContextBlock]
         '6. Finish: {"action_type":"finish","explanation":"..."}',
     ]
     verification_rule = loop._verification_rule(session)
+    unavailable = sorted(getattr(session, "unavailable_runners", ()) or ())
+    env_note = "- Env: Use workspace-relative paths (/workspace in Docker); avoid pipes masking exit codes."
+    if unavailable:
+        env_note += f" Unavailable: {', '.join(unavailable)}."
     rules = [
         '\nRules & Policies:',
         ('- Anti-tamper: All workspace files are read-only, including tests and implementation files.' if read_only else
          '- Anti-tamper: All test files (tests/, *_test.go, *.test.ts, *.spec.js, etc.) are strictly immutable. Only patch non-test implementation source files.'),
+        env_note,
         verification_rule,
         ("- Finish: Submit 'finish' once analysis is complete; distinguish inspected code from executed verification."
          if read_only else

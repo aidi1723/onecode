@@ -77,12 +77,16 @@ def _read_path_coordinates(workspace_root: Path, relative_path: str) -> tuple[Pa
     if raw.is_absolute():
         # Both coordinates identify the workspace when its root contains a
         # symlink. Rebase lexically so sensitive names inside it survive.
+        matched = False
         for coordinate_root in (workspace_root.absolute(), root):
             try:
                 relative_path = raw.relative_to(coordinate_root).as_posix()
+                matched = True
                 break
             except ValueError:
                 continue
+        if not matched and relative_path.startswith("/workspace/") and root != Path("/workspace"):
+            relative_path = relative_path.removeprefix("/workspace/")
     return root, relative_path
 
 
@@ -275,53 +279,7 @@ class PathGuard:
         argv: Sequence[str] | None,
     ) -> str | None:
         """Detect shell commands that attempt to write, modify, or delete control plane paths."""
-        if not argv:
-            return None
-        parts = list(argv)
-        if len(parts) >= 3 and parts[0] in {"bash", "sh", "/bin/bash", "/bin/sh"} and parts[1] in {"-c", "-lc", "-cl"}:
-            cmd_str = str(parts[2])
-        else:
-            cmd_str = " ".join(str(p) for p in parts)
-
-        # 1. Shell redirection targets (e.g. > file, >> file, tee file, 1>file, 2>file)
-        redirection_targets = re.findall(
-            r"(?:>>?|tee\s+(?:-[a-z0-9-]+\s+)*)\s*([^\s;|<>&\"']+)",
-            cmd_str,
-        )
-        for target in redirection_targets:
-            clean_target = target.strip().strip('"\'')
-            if cls.is_control_plane_path(clean_target):
-                return f"Shell redirection targets protected control plane path '{clean_target}'"
-
-        # 2. Segment-level mutating command checks
-        mutating_verbs = frozenset({"rm", "unlink", "truncate", "shred", "touch", "cp", "mv", "install", "chmod", "sed"})
-        for sub in re.split(r"[;&|\n]+", cmd_str):
-            sub_clean = sub.strip()
-            if not sub_clean:
-                continue
-            sub_tokens = [t.strip().strip('"\'') for t in sub_clean.split() if t.strip()]
-            if not sub_tokens:
-                continue
-            verb = posixpath.basename(sub_tokens[0].lower())
-            if verb in mutating_verbs:
-                if verb == "sed":
-                    has_inplace = any(tok.startswith("-i") or tok.startswith("--in-place") for tok in sub_tokens[1:])
-                    if not has_inplace:
-                        continue
-                for tok in sub_tokens[1:]:
-                    if tok.startswith("-"):
-                        continue
-                    if cls.is_control_plane_path(tok):
-                        return f"Command '{verb}' targets protected control plane path '{tok}'"
-
-        # 3. Inline script writes targeting control plane paths
-        if any(head in cmd_str for head in ("python", "node", "ruby", "perl")):
-            for candidate in re.findall(r"['\"]([A-Za-z0-9_./\\-]+)['\"]", cmd_str):
-                if cls.is_control_plane_path(candidate):
-                    if re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", cmd_str):
-                        return f"Script execution targets protected control plane path '{candidate}'"
-
-        return None
+        return _detect_command_control_plane_tamper(cls, workspace_root, argv)
 
     @classmethod
     def _denied_host_root(cls, resolved: Path) -> bool:
@@ -546,12 +504,16 @@ class PathGuard:
     })
     _NON_SECRET_SCAN_SKIP_DIRS = frozenset({
         "__pycache__", "node_modules", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache",
+        "target", "build", "dist", "vendor", ".tox", ".nox", ".cargo",
     })
     _SEARCH_VALUE_FLAGS = frozenset({
         "-e", "--regexp", "-m", "--max-count", "-A", "--after-context",
         "-B", "--before-context", "-C", "--context", "-g", "--glob",
         "-t", "--type", "-T", "--type-not", "--exclude", "--exclude-dir",
         "--include", "-f", "--file",
+        "--color", "--colour", "--max-depth", "--max-filesize", "--encoding",
+        "--engine", "-j", "--threads", "-d", "--directories", "-D", "--devices",
+        "--label", "--sort", "--sortr", "--path-separator",
     })
 
     @classmethod
@@ -743,19 +705,29 @@ def _extract_recursive_search_targets(verb: str, args: list[str]) -> tuple[bool,
     has_explicit_pattern = verb in {"rg", "ag"} and "--files" in args
     positionals: list[str] = []
     skip_next = False
+    end_of_options = False
     for tok in args:
         if skip_next:
             skip_next = False
             continue
+        if end_of_options:
+            positionals.append(tok)
+            continue
+        if tok == "--":
+            end_of_options = True
+            continue
         if tok == "--files":
             has_explicit_pattern = True
             continue
-        if tok in PathGuard._SEARCH_VALUE_FLAGS:
+        if tok in PathGuard._SEARCH_VALUE_FLAGS or (tok == "-E" and verb in {"rg", "ag"}):
             if tok in {"-e", "--regexp"}:
                 has_explicit_pattern = True
             skip_next = True
             continue
         if tok.startswith("--regexp=") or tok.startswith("-e="):
+            has_explicit_pattern = True
+            continue
+        if tok.startswith("-e") and len(tok) > 2 and not tok.startswith("--"):
             has_explicit_pattern = True
             continue
         if tok in {"-r", "-R", "--recursive", "--dereference-recursive"} or (
@@ -887,6 +859,65 @@ def _split_shell_segments(cmd_str: str) -> list[str]:
     if tail:
         segments.append(tail)
     return segments
+
+
+def _detect_command_control_plane_tamper(
+    cls: type[PathGuard],
+    workspace_root: Path,
+    argv: Sequence[str] | None,
+) -> str | None:
+    del workspace_root
+    if not argv:
+        return None
+    parts = [str(p) for p in argv]
+    mutating_verbs = frozenset({"rm", "unlink", "truncate", "shred", "touch", "cp", "mv", "install", "chmod", "sed", "tee"})
+    shell_exe = posixpath.basename(parts[0]).lower()
+    is_shell = len(parts) >= 3 and shell_exe in {"bash", "sh", "zsh", "dash"} and parts[1] in {"-c", "-lc", "-cl"}
+    if is_shell:
+        cmd_str = parts[2]
+        for target in re.findall(r"(?:>>?|tee\s+(?:-[a-z0-9-]+\s+)*)\s*([^\s;|<>&\"']+)", cmd_str):
+            clean_target = target.strip().strip('"\'')
+            if cls.is_control_plane_path(clean_target):
+                return f"Shell redirection targets protected control plane path '{clean_target}'"
+        for sub_clean in (sub.strip() for sub in re.split(r"[;&|\n]+", cmd_str) if sub.strip()):
+            sub_tokens = [t.strip().strip('"\'') for t in sub_clean.split() if t.strip()]
+            if not sub_tokens:
+                continue
+            verb = posixpath.basename(sub_tokens[0].lower())
+            if verb in mutating_verbs:
+                if verb == "sed" and not any(tok.startswith(("-i", "--in-place")) for tok in sub_tokens[1:]):
+                    continue
+                for tok in sub_tokens[1:]:
+                    if not tok.startswith("-") and cls.is_control_plane_path(tok):
+                        return f"Command '{verb}' targets protected control plane path '{tok}'"
+        if any(head in cmd_str for head in ("python", "node", "ruby", "perl")):
+            for candidate in re.findall(r"['\"]([A-Za-z0-9_./\\-]+)['\"]", cmd_str):
+                if cls.is_control_plane_path(candidate) and re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", cmd_str):
+                    return f"Script execution targets protected control plane path '{candidate}'"
+        return None
+
+    unwrapped = _unwrap_command_wrappers(parts)
+    while unwrapped and posixpath.basename(unwrapped[0].lower()) == "sudo":
+        unwrapped = unwrapped[1:]
+        while unwrapped and unwrapped[0].startswith("-"):
+            unwrapped = unwrapped[1:]
+    if not unwrapped:
+        return None
+    verb = posixpath.basename(unwrapped[0].lower())
+    if verb in mutating_verbs:
+        if verb != "sed" or any(tok.startswith(("-i", "--in-place")) for tok in unwrapped[1:]):
+            for tok in unwrapped[1:]:
+                if not tok.startswith("-") and cls.is_control_plane_path(tok):
+                    return f"Command '{verb}' targets protected control plane path '{tok}'"
+    if (
+        re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?|node|nodejs|ruby|perl", verb)
+        and any(flag in unwrapped[1:] for flag in {"-c", "-e", "--eval"})
+    ):
+        script_text = " ".join(unwrapped[1:])
+        for candidate in re.findall(r"['\"]([A-Za-z0-9_./\\-]+)['\"]", script_text):
+            if cls.is_control_plane_path(candidate) and re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", script_text):
+                return f"Script execution targets protected control plane path '{candidate}'"
+    return None
 
 
 def _detect_command_sensitive_read(

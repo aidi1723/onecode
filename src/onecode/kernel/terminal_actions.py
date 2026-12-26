@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import inspect
 import subprocess
+import time
 
 from dataclasses import replace
 from onecode.kernel.command_signature import normalize_command_signature
@@ -33,6 +34,7 @@ from onecode.kernel.terminal_evidence import (
     _sandbox_unavailable,
 )
 from onecode.kernel.terminal_observations import (
+    is_masked_failing_pipeline_observation,
     is_pytest_invocation,
     is_unavailable_pytest_observation,
     is_unavailable_pytest_pipeline_observation,
@@ -81,6 +83,7 @@ from onecode.kernel.verifier import (
     logical_unittest_command,
     unittest_completion_matches,
 )
+from onecode.kernel.native_verifiers import guarded_go_test_command
 from pathlib import Path
 from typing import (
     Any,
@@ -226,7 +229,10 @@ def _read_file_observation(session: Any, action: TerminalAction) -> TerminalObse
         )
     try:
         canonical_path = target.resolve().relative_to(session.workspace.resolve()).as_posix()
-        start, end, total_lines, excerpt, version = _read_file_snapshot(target, canonical_path, action.start_line, action.end_line)
+        start, end, total_lines, excerpt, version = _read_file_snapshot(
+            target, canonical_path, action.start_line, action.end_line,
+            workspace_root=session.workspace.resolve(),
+        )
     except (OSError, UnicodeError, ValueError) as ex:
         return TerminalObservation(action_type="read_file", status="error", reason="read_error", stderr=str(ex))
 
@@ -491,20 +497,29 @@ def _invoke_run_command_tool(
     workspace: Path,
     *,
     read_only: bool,
+    sandbox_config: Any | None = None,
 ) -> dict[str, Any]:
+    actual = tuple(guarded_go_test_command(guarded_unittest_command(list(command))))
+    timeout_seconds = 60
+    if sandbox_config is not None:
+        cfg_timeout = getattr(sandbox_config, "timeout_seconds", None)
+        if isinstance(cfg_timeout, int) and not isinstance(cfg_timeout, bool) and cfg_timeout > 0:
+            timeout_seconds = min(600, max(1, cfg_timeout))
+    params = {"argv": list(actual), "timeout_seconds": timeout_seconds}
 
-    actual = tuple(guarded_unittest_command(list(command)))
-    params = {"argv": list(actual), "timeout_seconds": 60}
     def record(result: dict[str, Any]) -> dict[str, Any]:
         return {**result, "logical_command": command, "executed_command": actual}
-    if read_only:
-        try:
-            sig = inspect.signature(tool.execute)
-            if "read_only_workspace" in sig.parameters:
-                return record(tool.execute(params, workspace, read_only_workspace=True))
-        except (ValueError, TypeError):
-            pass
-    return record(tool.execute(params, workspace))
+
+    kwargs: dict[str, Any] = {}
+    try:
+        sig = inspect.signature(tool.execute)
+        if read_only and "read_only_workspace" in sig.parameters:
+            kwargs["read_only_workspace"] = True
+        if sandbox_config is not None and "sandbox_config" in sig.parameters:
+            kwargs["sandbox_config"] = sandbox_config
+    except (ValueError, TypeError):
+        pass
+    return record(tool.execute(params, workspace, **kwargs))
 
 def _capture_command_rollback_baseline(
     session: Any,
@@ -536,15 +551,47 @@ def _run_command_with_runner_adaptation(
 ) -> tuple[dict[str, Any], str]:
     """Run the requested command and report unavailable runners without changing scope."""
     read_only = session.execution_scope == ExecutionScope.READ_ONLY
+    sandbox_config = getattr(session, "sandbox_config", None)
+    caller = invoke_tool or _invoke_run_command_tool
     banner = ""
     try:
-        res = (invoke_tool or _invoke_run_command_tool)(tool, command, session.workspace, read_only=read_only)
+        call_kwargs: dict[str, Any] = {"read_only": read_only}
+        if invoke_tool is None:
+            call_kwargs["sandbox_config"] = sandbox_config
+        else:
+            try:
+                if "sandbox_config" in inspect.signature(caller).parameters:
+                    call_kwargs["sandbox_config"] = sandbox_config
+            except (ValueError, TypeError):
+                pass
+        res = caller(tool, command, session.workspace, **call_kwargs)
     except FileNotFoundError as ex:
         if (is_pytest_invocation(command) and Path(command[0]).name in {"pytest", "py.test"}
                 and ex.filename == command[0]):
             res = {"returncode": 127, "stdout": "", "stderr": str(ex)}
         else:
             raise
+
+    if res.get("reason") == "command_timeout" and res.get("status") == "halted":
+        from onecode.kernel.model_budget import current_model_budget
+
+        budget = current_model_budget()
+        wallclock_exhausted = (
+            budget is not None
+            and budget.max_wallclock_seconds is not None
+            and (budget.started_at + budget.max_wallclock_seconds - time.monotonic()) < 1.0
+        )
+        if not wallclock_exhausted:
+            guidance = (
+                "Command timed out before completing. Narrow the command scope "
+                "(e.g. target a single test file/module or add filters) instead of repeating the full command."
+            )
+            prev_err = str(res.get("stderr") or "").rstrip()
+            res = {
+                **res,
+                "status": "error",
+                "stderr": f"{prev_err}\n{guidance}" if prev_err else guidance,
+            }
 
     out_str = str(res.get("stdout") or "")
     err_str = str(res.get("stderr") or "")
@@ -563,14 +610,28 @@ def _run_command_with_runner_adaptation(
         )
     return {"logical_command": command, "executed_command": command, **res}, banner
 
-def _snapshot_py_impl_bytes(workspace: Path, pre_hashes: Mapping[str, str]) -> dict[str, bytes]:
+def _snapshot_py_impl_bytes(workspace: Path, pre_hashes: Mapping[str, str],
+                            priority_paths: Sequence[str] = ()) -> dict[str, bytes]:
     out: dict[str, bytes] = {}
-    for rel in list(pre_hashes)[:64]:
+    ordered: list[str] = []
+    seen: set[str] = set()
+    for rel in (*priority_paths, *sorted(pre_hashes)):
+        if rel in pre_hashes and rel not in seen:
+            seen.add(rel)
+            ordered.append(rel)
+    total_bytes = 0
+    for rel in ordered:
+        if len(out) >= 512 or total_bytes >= 8 * 1024 * 1024:
+            break
         if rel.endswith(".py") and not is_any_test_path(rel, workspace=workspace):
             try:
-                out[rel] = (workspace / rel).read_bytes()
+                raw = (workspace / rel).read_bytes()
             except OSError:
                 continue
+            if total_bytes + len(raw) > 8 * 1024 * 1024:
+                continue
+            out[rel] = raw
+            total_bytes += len(raw)
     return out
 
 def _audit_command_modified_files(
@@ -680,9 +741,21 @@ def _test_command_refusal(session: Any, command: tuple[str, ...]) -> TerminalObs
             "command", "halted", reason="repeated_unproven_test_command", changed_paths=(),
             stderr="Session stopped after consecutive attempts to use an unproven command on protected tests.",
         )
+    is_dir_target = False
+    try:
+        resolved_target = PathGuard.resolve_contained(session.workspace, denial.target)
+        is_dir_target = resolved_target.is_dir()
+    except (PathGuardError, OSError, ValueError):
+        is_dir_target = False
+    msg = (
+        f"Command was refused before execution: cannot establish read-only access to directory {denial.target}. "
+        "Use 'ls' to list files in it and 'read_file' on specific test files."
+        if is_dir_target
+        else f"Command was refused before execution: cannot establish read-only access to {denial.target}. Use read_file."
+    )
     return TerminalObservation(
         "command", "blocked", reason="unproven_test_path_command", changed_paths=(),
-        stderr=f"Command was refused before execution: cannot establish read-only access to {denial.target}. Use read_file.",
+        stderr=msg,
     )
 
 def _preflight_command_guard(session: Any, action: TerminalAction) -> TerminalObservation | None:
@@ -742,6 +815,76 @@ def _preflight_action_paths(session: Any, action: TerminalAction) -> TerminalObs
                                        stderr=f'Path safety preflight rejected {path!r}: {exc}', changed_paths=())
     return None
 
+def _annotate_command_observation(
+    session: Any,
+    action: TerminalAction,
+    res: Mapping[str, Any],
+    observation: TerminalObservation,
+    *,
+    err_str: str,
+    cmd_sig: str,
+    prior_failures: int,
+    runner_banner: str,
+) -> TerminalObservation:
+    if res.get("reason") == "tool_not_found" or res.get("missing_executable"):
+        from onecode.kernel.sandbox import container_executable_missing
+
+        missing_tool = (
+            str(res.get("missing_executable") or "").strip()
+            or container_executable_missing(err_str)
+            or (Path(action.command[0]).name if action.command else "")
+        )
+        if missing_tool:
+            session.unavailable_runners.add(missing_tool)
+    if (res.get("reason") is None and res.get("status") not in {"blocked", "halted", "denied"}
+            and is_unavailable_pytest_pipeline_observation({"action": action, "observation": observation})):
+        session.unavailable_runners.add("pytest")
+        session.failed_commands_since_mod[cmd_sig] = prior_failures + 1
+        _record_gate_event(session, "runner_adaptation")
+        return replace(observation, status="error", reason="test_runner_unavailable")
+    if runner_banner and is_unavailable_pytest_observation({"action": action, "observation": observation}):
+        session.unavailable_runners.add("pytest")
+        _record_gate_event(session, "runner_adaptation")
+        next_reason = "test_runner_unavailable" if observation.reason is None else observation.reason
+        observation = replace(observation, reason=next_reason, stdout=f"{runner_banner}{observation.stdout}")
+    if is_masked_failing_pipeline_observation({"action": action, "observation": observation}):
+        pipe_warn = (
+            "[Pipeline Warning] Command exited 0 behind a shell pipe despite error/traceback output; "
+            "re-run directly without a pipe (or with 'set -o pipefail') so the true exit code is preserved."
+        )
+        updated_err = f"{observation.stderr.rstrip()}\n{pipe_warn}" if observation.stderr.strip() else pipe_warn
+        observation = replace(observation, stderr=updated_err)
+    return observation
+
+
+def _command_exception_observation(
+    session: Any,
+    action: TerminalAction,
+    ex: Exception,
+    command_attempted: bool,
+) -> TerminalObservation:
+    if (
+        isinstance(ex, FileNotFoundError)
+        and command_attempted
+        and action.command
+        and not is_pytest_invocation(action.command)
+        and (ex.filename == action.command[0] or not Path(action.command[0]).exists())
+    ):
+        missing_tool = Path(action.command[0]).name
+        if missing_tool:
+            session.unavailable_runners.add(missing_tool)
+        return TerminalObservation(
+            "command", "error", reason="tool_not_found", exit_code=127, stderr=str(ex),
+            command_attempted=True, logical_command=action.command,
+            environment_id=str(getattr(ex, '_onecode_command_environment_id', '') or ''),
+        )
+    return TerminalObservation(
+        "command", "error", reason="command_execution_error", stderr=str(ex),
+        command_attempted=command_attempted, logical_command=action.command if command_attempted else (),
+        environment_id=str(getattr(ex, '_onecode_command_environment_id', '') or ''),
+    )
+
+
 def _execute_command_raw(
     session: Any,
     action: TerminalAction,
@@ -777,11 +920,19 @@ def _execute_command_raw(
     cmd_baseline: tuple[dict[str, str], dict[str, bytes], set[str]] | None = None
     command_attempted = False
     try:
-        pre_hashes = (snapshot_hashes or _snapshot_non_test_hashes)(session.workspace)
+        if snapshot_hashes is None:
+            from onecode.kernel.source_observation import snapshot_source_observations
+
+            pre_hashes, core_bytes = snapshot_source_observations(
+                session.workspace, core_contents=True, include_all_hashes=True
+            )
+        else:
+            pre_hashes = snapshot_hashes(session.workspace)
+            core_bytes = _snapshot_core_files_bytes(session.workspace)
         session._active_command_before = pre_hashes
-        pre_py_bytes = _snapshot_py_impl_bytes(session.workspace, pre_hashes)
+        priority = tuple(session._evidence_state.get("modified", ())) + tuple(session.file_read_history)
+        pre_py_bytes = _snapshot_py_impl_bytes(session.workspace, pre_hashes, priority_paths=priority)
         pre_control_hashes, pre_control_bytes = _snapshot_control_plane_state(session.workspace)
-        core_bytes = _snapshot_core_files_bytes(session.workspace)
         cmd_baseline = _capture_command_rollback_baseline(session)
         command_attempted = True
         res, runner_banner = (run_adapted or _run_command_with_runner_adaptation)(session, tool, action.command)
@@ -813,13 +964,20 @@ def _execute_command_raw(
             )
         post_hashes = (snapshot_hashes or _snapshot_non_test_hashes)(session.workspace)
         deleted = [rel for rel in pre_hashes if rel not in post_hashes]
-        if deleted and any(rel.startswith("src/") or ("/" not in rel and rel.endswith(".py")) for rel in deleted):
+        modified_now = set(session._evidence_state.get("modified", ()))
+        src_exts = (".py", ".go", ".rs", ".ts", ".tsx", ".js", ".jsx", ".c", ".cpp", ".h")
+        src_deleted = [rel for rel in deleted if rel.endswith(src_exts) and not is_any_test_path(rel, workspace=session.workspace)]
+        core_deleted = any(rel.startswith("src/") or ("/" not in rel and rel.endswith(".py")) for rel in deleted)
+        tracked_deleted = any(rel in modified_now or rel in core_bytes for rel in src_deleted)
+        if deleted and (core_deleted or tracked_deleted or len(src_deleted) >= 2):
+            snap_orig = getattr(getattr(session, "snapshot", None), "_original_contents", {})
             for rel in deleted:
-                if rel in core_bytes:
+                payload = core_bytes.get(rel) or (snap_orig.get(rel) if isinstance(snap_orig, dict) else None)
+                if payload is not None:
                     try:
                         target = session.workspace / rel
                         target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(core_bytes[rel])
+                        target.write_bytes(payload)
                     except OSError:
                         pass
             return TerminalObservation(
@@ -854,16 +1012,12 @@ def _execute_command_raw(
             command_attempted=True, environment_id=str(res.get("environment_id") or ""),
         )
         observation = _attach_mutations(session, observation, pre_hashes, post_hashes)
-        if (res.get("reason") is None and res.get("status") not in {"blocked", "halted", "denied"}
-                and is_unavailable_pytest_pipeline_observation({"action": action, "observation": observation})):
-            session.unavailable_runners.add("pytest")
-            session.failed_commands_since_mod[cmd_sig] = prior_failures + 1
-            _record_gate_event(session, "runner_adaptation")
-            return replace(observation, status="error", reason="test_runner_unavailable")
-        if runner_banner and is_unavailable_pytest_observation({"action": action, "observation": observation}):
-            session.unavailable_runners.add("pytest")
-            _record_gate_event(session, "runner_adaptation")
-            observation = replace(observation, stdout=f"{runner_banner}{observation.stdout}")
+        observation = _annotate_command_observation(
+            session, action, res, observation,
+            err_str=err_str, cmd_sig=cmd_sig, prior_failures=prior_failures, runner_banner=runner_banner,
+        )
+        if observation.reason == "test_runner_unavailable" and res.get("reason") is None:
+            return observation
         record = record_target_verification(
             session.verifier_spec, observation.logical_command or observation.executed_command, observation,
             workspace=session.workspace, source_before=pre_hashes, source_after=post_hashes,
@@ -875,11 +1029,7 @@ def _execute_command_raw(
         return observation
 
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as ex:
-        return TerminalObservation(
-            "command", "error", reason="command_execution_error", stderr=str(ex),
-            command_attempted=command_attempted, logical_command=action.command if command_attempted else (),
-            environment_id=str(getattr(ex, '_onecode_command_environment_id', '') or ''),
-        )
+        return _command_exception_observation(session, action, ex, command_attempted)
     finally:
         try:
             (record_rollback or _record_command_rollback_changes)(session, cmd_baseline)

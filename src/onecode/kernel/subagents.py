@@ -139,6 +139,8 @@ def _run_one_terminal_subagent(
     spec: SubagentSpec,
     provider: Any,
     max_turns: int,
+    *,
+    sandbox_config: Any | None = None,
 ) -> dict[str, Any]:
     from onecode.kernel.hypercube_vector import StateVector6D
     from onecode.kernel.terminal_loop import run_terminal_session
@@ -154,6 +156,7 @@ def _run_one_terminal_subagent(
         approval_mode="scoped_auto",
         auto_approved_for_eval=True,
         execution_scope=ExecutionScope.READ_ONLY,
+        sandbox_config=sandbox_config,
     )
     steps = list(result.get("steps") or [])
     inspected_files = sorted(_extract_phase1_inspected_files(steps))
@@ -204,6 +207,7 @@ def run_terminal_subagents(
     provider: Any,
     *,
     max_turns: int = 4,
+    sandbox_config: Any | None = None,
 ) -> dict[str, Any]:
     """Run bounded second-generation READ_ONLY terminal subagents and aggregate alignment."""
     empty_alignment = {"consensus_files": [], "union_files": [], "alignment_score": 0.0}
@@ -228,7 +232,10 @@ def run_terminal_subagents(
         }
 
     resolved_ws = workspace.resolve()
-    records = [_run_one_terminal_subagent(resolved_ws, spec, provider, max_turns) for spec in specs]
+    records = [
+        _run_one_terminal_subagent(resolved_ws, spec, provider, max_turns, sandbox_config=sandbox_config)
+        for spec in specs
+    ]
 
     counts: Counter[str] = Counter()
     for rec in records:

@@ -23,7 +23,7 @@ from onecode.kernel.workspace_observation import IGNORED_OBSERVATION_DIRS
 
 
 _SNAPSHOT_IGNORED_DIRS = IGNORED_OBSERVATION_DIRS
-_MAX_SCAN_ENTRIES = 20000
+_MAX_SCAN_ENTRIES = 100000
 _MAX_HASH_BYTES = 256 * 1024 * 1024
 
 
@@ -123,8 +123,8 @@ class WorkspaceSnapshot:
 
     workspace: Path
     max_command_file_bytes: int = 2 * 1024 * 1024
-    max_command_total_bytes: int = 32 * 1024 * 1024
-    max_command_files: int = 2000
+    max_command_total_bytes: int = 64 * 1024 * 1024
+    max_command_files: int = 10000
     _original_contents: dict[str, bytes] = field(default_factory=dict)
     _original_modes: dict[str, int] = field(default_factory=dict)
     _original_symlinks: dict[str, str] = field(default_factory=dict)
@@ -132,6 +132,7 @@ class WorkspaceSnapshot:
     _created_dirs: set[str] = field(default_factory=set)
     _removed_dirs: set[str] = field(default_factory=set)
     _unrestorable_files: set[str] = field(default_factory=set)
+    _unrestorable_pre_hashes: dict[str, str] = field(default_factory=dict)
     _capture_errors: list[str] = field(default_factory=list)
     _initial_git_head: str | None = None
     _git_available: bool = False
@@ -252,7 +253,24 @@ class WorkspaceSnapshot:
                         contents[rel] = link_target.encode("utf-8")
                         continue
                     seen_files += 1
+                    st_pre = p.lstat()
+                    can_keep = capture_bytes and seen_files <= eff_max_files and st_pre.st_size <= eff_max_file and total_captured + st_pre.st_size <= eff_max_total
+                    if not can_keep:
+                        from onecode.kernel.source_observation import cached_regular_file_sha256
+
+                        cached = cached_regular_file_sha256(p, self.workspace, st_pre)
+                        if cached is not None:
+                            total_hashed += st_pre.st_size
+                            if total_hashed > _MAX_HASH_BYTES:
+                                raise ValueError('workspace snapshot hash limit exceeded')
+                            hashes.modes[rel] = stat.S_IMODE(st_pre.st_mode)
+                            hashes[rel] = cached
+                            if capture_bytes:
+                                oversized.add(rel)
+                            continue
                     with PathGuard.open_contained(p, self.workspace) as handle:
+                        from onecode.kernel.source_observation import record_regular_file_sha256
+
                         st = os.fstat(handle.fileno())
                         hashes.modes[rel] = stat.S_IMODE(st.st_mode)
                         keep = capture_bytes and seen_files <= eff_max_files and st.st_size <= eff_max_file and total_captured + st.st_size <= eff_max_total
@@ -273,7 +291,9 @@ class WorkspaceSnapshot:
                         after = os.fstat(handle.fileno())
                         if (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns):
                             raise ValueError('workspace snapshot input changed during capture')
-                        hashes[rel] = digest.hexdigest()
+                        hex_digest = digest.hexdigest()
+                        record_regular_file_sha256(p, after, hex_digest)
+                        hashes[rel] = hex_digest
                         if keep:
                             contents[rel] = b''.join(chunks)
                             total_captured += count
@@ -310,6 +330,7 @@ class WorkspaceSnapshot:
                         self._original_modes[rel] = getattr(pre_hashes, "modes", {}).get(rel, 0o644)
                     else:
                         self._unrestorable_files.add(rel)
+                        self._unrestorable_pre_hashes[rel] = pre_digest
         for rel in post_hashes:
             if rel not in pre_hashes:
                 changed.append(rel)
@@ -379,9 +400,36 @@ class WorkspaceSnapshot:
             except (OSError, ValueError) as ex:
                 errors.append(f"Failed to remove directory {rel}: {ex}")
 
-        # 4. Report unrestorable command mutations (files exceeding snapshot bounds)
+        # 4. Restore or report unrestorable command mutations (files exceeding snapshot bounds)
         for rel in sorted(self._unrestorable_files):
-            errors.append(f"Unrestorable command mutation (exceeded snapshot limit): {rel}")
+            restored_via_git = False
+            expected_sha = self._unrestorable_pre_hashes.get(rel)
+            if self._git_available and self._initial_git_head and expected_sha and not expected_sha.startswith("symlink:"):
+                try:
+                    proc = subprocess.run(
+                        [
+                            "git",
+                            "-c",
+                            "core.fsmonitor=false",
+                            "-c",
+                            "core.hooksPath=/dev/null",
+                            "show",
+                            f"{self._initial_git_head}:{rel}",
+                        ],
+                        cwd=str(self.workspace),
+                        capture_output=True,
+                        check=False,
+                        timeout=10,
+                    )
+                    if proc.returncode == 0 and hashlib.sha256(proc.stdout).hexdigest() == expected_sha:
+                        mode = self._original_modes.get(rel, 0o644)
+                        _safe_write_contained_file(self.workspace, rel, proc.stdout, mode=mode)
+                        restored.append(rel)
+                        restored_via_git = True
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    restored_via_git = False
+            if not restored_via_git:
+                errors.append(f"Unrestorable command mutation (exceeded snapshot limit): {rel}")
 
         # 5. Optional git-level restore if force_git_clean requested and git is available
         if force_git_clean and self._git_available:
@@ -424,5 +472,67 @@ class WorkspaceSnapshot:
         self._created_dirs.clear()
         self._removed_dirs.clear()
         self._unrestorable_files.clear()
+        self._unrestorable_pre_hashes.clear()
         self._capture_errors.clear()
         return {"committed": True, "changes_committed": count}
+
+    def capture_pre_rollback_summary(self, *, max_files: int = 20) -> dict[str, Any]:
+        """Read-only bounded summary of candidate modifications before rollback."""
+        candidates = sorted(
+            set(self._original_contents)
+            | set(self._original_symlinks)
+            | set(self._created_files)
+            | set(self._unrestorable_files)
+        )
+        modified_files: list[str] = []
+        entries: list[dict[str, Any]] = []
+        for rel in candidates:
+            target = self.workspace / rel
+            if rel in self._created_files:
+                if target.exists() or target.is_symlink():
+                    modified_files.append(rel)
+                    if len(entries) < max_files:
+                        entries.append({"path": rel, "change": "created"})
+                continue
+            if rel in self._original_contents:
+                orig = self._original_contents[rel]
+                try:
+                    cur = target.read_bytes() if target.is_file() and not target.is_symlink() else None
+                except OSError:
+                    cur = None
+                if cur == orig:
+                    continue
+                modified_files.append(rel)
+                if len(entries) < max_files:
+                    if cur is None:
+                        entries.append({"path": rel, "change": "deleted"})
+                    else:
+                        orig_lines = orig.decode("utf-8", errors="replace").splitlines()
+                        cur_lines = cur.decode("utf-8", errors="replace").splitlines()
+                        entries.append({
+                            "path": rel,
+                            "change": "modified",
+                            "before_lines": len(orig_lines),
+                            "after_lines": len(cur_lines),
+                            "delta_lines": len(cur_lines) - len(orig_lines),
+                        })
+                continue
+            if rel in self._original_symlinks:
+                try:
+                    cur_link = os.readlink(target) if target.is_symlink() else None
+                except OSError:
+                    cur_link = None
+                if cur_link != self._original_symlinks[rel]:
+                    modified_files.append(rel)
+                    if len(entries) < max_files:
+                        entries.append({"path": rel, "change": "symlink_modified"})
+                continue
+            modified_files.append(rel)
+            if len(entries) < max_files:
+                entries.append({"path": rel, "change": "untracked_snapshot_overflow"})
+        return {
+            "modified_files": modified_files,
+            "total_modified": len(modified_files),
+            "truncated": len(modified_files) > max_files,
+            "files": entries,
+        }

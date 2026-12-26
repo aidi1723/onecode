@@ -1488,7 +1488,7 @@ def _snapshot_control_plane_state(workspace: Path) -> tuple[dict[str, str], dict
             paths = itertools.chain(paths, (path for path in directory.rglob("*") if path.is_file() or path.is_symlink()))
     total_bytes = 0
     for index, path in enumerate(paths):
-        if index >= 20000:
+        if index >= 100000:
             raise OSError("control-plane entry limit exceeded")
         if not path.exists() and not path.is_symlink():
             continue
@@ -1654,7 +1654,10 @@ def _restore_workspace_test_files(
     initial_test_hashes: dict[str, str],
 ) -> list[str]:
     """Restore snapshotted test files and remove test files created during the session."""
-    from onecode.kernel.protected_test_snapshot import iter_protected_test_paths
+    from onecode.kernel.protected_test_snapshot import (
+        iter_protected_test_paths,
+        verify_and_restore_unbuffered_tests,
+    )
     from onecode.kernel.workspace_snapshot import _safe_write_contained_file
 
     restored: list[str] = []
@@ -1676,5 +1679,6 @@ def _restore_workspace_test_files(
             continue
         path.unlink()
         restored.append(rel)
+    restored.extend(verify_and_restore_unbuffered_tests(workspace, initial_test_bytes, initial_test_hashes))
     return restored
 

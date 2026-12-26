@@ -58,13 +58,24 @@ def _coalesce_line_intervals(intervals: list[tuple[int, int]]) -> list[tuple[int
     return merged
 
 
+MAX_BATCH_READ_FILE_BYTES = 2 * 1024 * 1024
+
+
 def _read_coalesced_file_ranges(
     target: Any,
     rel_p: str,
     bounds: list[tuple[int | None, int | None]],
+    *,
+    workspace_root: Any | None = None,
 ) -> tuple[set[int], str, str, str | None, int]:
     """Read a file once and render a coalesced excerpt for one or more requested bounds."""
-    raw = target.read_bytes()
+    if workspace_root is not None:
+        with PathGuard.open_contained(target, workspace_root) as handle:
+            raw = handle.read(MAX_BATCH_READ_FILE_BYTES + 1)
+    else:
+        raw = target.read_bytes()
+    if len(raw) > MAX_BATCH_READ_FILE_BYTES:
+        raise ValueError(f"file exceeds {MAX_BATCH_READ_FILE_BYTES} byte read limit")
     version = hashlib.sha256(raw).hexdigest()
     lines = raw.decode("utf-8").splitlines()
     total = len(lines)
@@ -190,11 +201,14 @@ def execute_batch_read_observation(
         resolved_targets.append((rel_p, target, item_start, item_end))
 
     ordered_paths, grouped, notes, failure_events = _group_batch_read_targets(session.workspace, resolved_targets)
+    ws_root = session.workspace.resolve()
     reads: list[tuple[dict[str, Any], str]] = []
     for rel_p in ordered_paths:
         target, bounds = grouped[rel_p]
         try:
-            requested, excerpt, version, item_reason, total_lines = _read_coalesced_file_ranges(target, rel_p, bounds)
+            requested, excerpt, version, item_reason, total_lines = _read_coalesced_file_ranges(
+                target, rel_p, bounds, workspace_root=ws_root,
+            )
             if item_reason is not None:
                 notes.append(f"'{rel_p}': {item_reason}; file has {total_lines} lines.")
                 failure_events.append({"path": rel_p, "kind": "failure", "reason": item_reason,

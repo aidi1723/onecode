@@ -194,24 +194,34 @@ class ReadHistoryRemediationTests(unittest.TestCase):
         self.assertFalse(outcomes[-1].read_events[0]['delivered'])
 
     def test_snapshot_hash_and_output_come_from_the_same_read(self):
+        from contextlib import contextmanager
         from unittest.mock import patch
         import hashlib
+        from onecode.kernel.path_guard import PathGuard
         self.make_files(1)
         path = self.ws / 'mod_0.py'
         session = TerminalSession(self.ws, 'snapshot identity', max_turns=5)
-        original = Path.read_bytes
+        original_open = PathGuard.open_contained
         old = path.read_bytes()
-        calls = []
-        def racing_read(candidate):
-            raw = original(candidate)
-            if candidate.resolve() == path.resolve():
-                calls.append(candidate)
-                candidate.write_text('CHANGED_AFTER_SNAPSHOT = True\n')
-            return raw
-        with patch.object(Path, 'read_bytes', racing_read):
+        snapshot_opens = []
+
+        @contextmanager
+        def racing_open(candidate, root):
+            with original_open(candidate, root) as handle:
+                orig_read = handle.read
+                class _RacingHandle:
+                    def read(self, size=-1):
+                        raw = orig_read(size)
+                        if candidate.resolve() == path.resolve() and not snapshot_opens:
+                            snapshot_opens.append(candidate)
+                            candidate.write_text('CHANGED_AFTER_SNAPSHOT = True\n')
+                        return raw
+                yield _RacingHandle()
+
+        with patch.object(PathGuard, 'open_contained', side_effect=racing_open):
             from onecode.kernel.terminal_loop import _read_file_observation
             obs = _read_file_observation(session, TerminalAction('read_file', path='mod_0.py'))
-        self.assertEqual(len(calls), 1)
+        self.assertEqual(len(snapshot_opens), 1)
         self.assertEqual(obs.read_events[0]['content_sha256'], hashlib.sha256(old).hexdigest())
         self.assertIn('VALUE_0', obs.output)
         self.assertNotIn('CHANGED_AFTER', obs.output)

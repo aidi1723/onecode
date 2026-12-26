@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
 import os
 import platform
 import posixpath
+import re
 import shutil
 import subprocess
 import sys
@@ -20,17 +22,70 @@ def default_sandbox_image() -> str:
     return chosen or "python:3.12-slim"
 
 
+def default_sandbox_timeout() -> int:
+    raw = os.environ.get("ONECODE_SANDBOX_TIMEOUT", "").strip()
+    if raw:
+        try:
+            val = int(raw)
+        except ValueError:
+            val = 60
+        return min(600, max(1, val))
+    return 60
+
+
+def default_sandbox_memory() -> str:
+    return os.environ.get("ONECODE_SANDBOX_MEMORY", "").strip() or "512m"
+
+
+def default_sandbox_cpus() -> str:
+    return os.environ.get("ONECODE_SANDBOX_CPUS", "").strip() or "1"
+
+
+def default_sandbox_tmpfs() -> str:
+    return os.environ.get("ONECODE_SANDBOX_TMPFS", "").strip() or "/tmp:rw,noexec,nosuid,size=64m"
+
+
+def _sandbox_cpu_count_str(cpus: str) -> str:
+    try:
+        parsed = float(cpus)
+    except (TypeError, ValueError):
+        return "1"
+    if not math.isfinite(parsed) or parsed <= 0:
+        return "1"
+    return str(max(1, int(parsed)))
+
+
+def _sandbox_runtime_env_pairs(config: SandboxConfig) -> list[str]:
+    cpu_n = _sandbox_cpu_count_str(config.cpus)
+    pairs = [
+        "HOME=/tmp",
+        "TMPDIR=/tmp",
+        "XDG_CACHE_HOME=/tmp/.cache",
+        "NPM_CONFIG_CACHE=/tmp/.npm",
+        "CARGO_HOME=/tmp/.cargo",
+        f"OMP_NUM_THREADS={cpu_n}",
+        f"OPENBLAS_NUM_THREADS={cpu_n}",
+        f"RAYON_NUM_THREADS={cpu_n}",
+        f"CARGO_BUILD_JOBS={cpu_n}",
+        f"GOMAXPROCS={cpu_n}",
+        f"PYTHON_CPU_COUNT={cpu_n}",
+    ]
+    if (config.workspace / "go.mod").is_file():
+        pairs.extend(["GOTMPDIR=/tmp/go-build", "GOCACHE=/tmp/go-build/cache"])
+    return pairs
+
+
 @dataclass(frozen=True)
 class SandboxConfig:
     workspace: Path
     image: str = field(default_factory=default_sandbox_image)
     network: str = "none"
-    memory: str = "512m"
-    cpus: str = "1"
-    timeout_seconds: int = 60
+    memory: str = field(default_factory=default_sandbox_memory)
+    cpus: str = field(default_factory=default_sandbox_cpus)
+    timeout_seconds: int = field(default_factory=default_sandbox_timeout)
     pids_limit: int = 256
     read_only: bool = True
-    tmpfs: str = "/tmp:rw,noexec,nosuid,size=64m"
+    tmpfs: str = field(default_factory=default_sandbox_tmpfs)
     workdir: str = "/workspace"
     workspace_read_only: bool = False
 
@@ -101,6 +156,10 @@ def build_docker_command(config: SandboxConfig, command: Sequence[str], name: st
         "ALL",
         "--tmpfs",
         config.tmpfs,
+    ])
+    if (config.workspace / "go.mod").is_file():
+        docker_command.extend(["--tmpfs", "/tmp/go-build:rw,nosuid,nodev,size=128m"])
+    docker_command.extend([
         "--env",
         "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
         "--env",
@@ -118,6 +177,8 @@ def build_docker_command(config: SandboxConfig, command: Sequence[str], name: st
         "--env",
         f"PYTHONPATH={_container_pythonpath(config)}",
     ])
+    for env_pair in _sandbox_runtime_env_pairs(config):
+        docker_command.extend(["--env", env_pair])
     if ":" in config.workspace.as_posix():
         raise ValueError("sandbox workspace path must not contain ':'")
     if config.read_only:
@@ -283,12 +344,31 @@ def workspace_container_name(workspace: Path) -> str:
     return f"onecode-{digest}"
 
 
+def _mount_entry_fingerprint(mount_spec: str) -> str:
+    if mount_spec.startswith("type=bind,"):
+        for part in mount_spec.split(","):
+            if part.startswith("src="):
+                src = part.removeprefix("src=")
+                if src and src != "/dev/null":
+                    try:
+                        st = os.stat(src)
+                        return f"{mount_spec}|dev={st.st_dev}|ino={st.st_ino}"
+                    except OSError:
+                        return f"{mount_spec}|missing"
+                break
+    return mount_spec
+
+
 def _expected_mount_fingerprint(config: SandboxConfig) -> str:
     command = build_docker_command(config, ["true"])
     mounts = sorted(
-        command[idx + 1]
+        _mount_entry_fingerprint(command[idx + 1])
         for idx in range(len(command) - 1)
         if command[idx] == "--mount"
+    )
+    mounts.append(
+        f"spec|net={config.network}|mem={config.memory}|cpus={config.cpus}"
+        f"|pids={config.pids_limit}|ro={config.read_only}|tmpfs={config.tmpfs}"
     )
     return hashlib.sha256("\n".join(mounts).encode("utf-8")).hexdigest()
 
@@ -304,6 +384,9 @@ def build_container_create(config: SandboxConfig) -> list[str]:
 def build_container_exec(config: SandboxConfig, command: Sequence[str]) -> list[str]:
     if not command:
         raise ValueError("sandbox command must not be empty")
+    extra_env: list[str] = []
+    for env_pair in _sandbox_runtime_env_pairs(config):
+        extra_env.extend(["-e", env_pair])
     return [
         "docker",
         "exec",
@@ -323,6 +406,7 @@ def build_container_exec(config: SandboxConfig, command: Sequence[str]) -> list[
         "_ONECODE_GUARD_WORKSPACE=/workspace",
         "-e",
         f"PYTHONPATH={_container_pythonpath(config)}",
+        *extra_env,
         workspace_container_name(config.workspace),
         *command,
     ]
@@ -331,6 +415,8 @@ def build_container_exec(config: SandboxConfig, command: Sequence[str]) -> list[
 def _container_pythonpath(config: SandboxConfig) -> str:
     """Map declared workspace import directories; never forward host outsiders."""
     roots = ["/workspace", "/workspace/tests"]
+    if (config.workspace / "src").is_dir() and "/workspace/src" not in roots:
+        roots.append("/workspace/src")
     cwd = config.workspace / Path(config.workdir).relative_to("/workspace")
     for entry in os.environ.get("PYTHONPATH", "").split(os.pathsep):
         if not entry:
@@ -349,6 +435,56 @@ def _container_pythonpath(config: SandboxConfig) -> str:
 
 _CONTAINER_LOCKS: dict[str, threading.Lock] = {}
 _CONTAINER_LOCKS_GUARD = threading.Lock()
+_ACTIVE_REUSED_CONTAINERS: set[str] = set()
+
+
+def _track_reused_container(name: str) -> None:
+    with _CONTAINER_LOCKS_GUARD:
+        _ACTIVE_REUSED_CONTAINERS.add(name)
+
+
+def cleanup_workspace_sandbox(workspace: Path) -> bool:
+    """Best-effort removal of a reused container started by this process for workspace."""
+    name = workspace_container_name(workspace)
+    with _CONTAINER_LOCKS_GUARD:
+        if name not in _ACTIVE_REUSED_CONTAINERS:
+            return False
+    with _container_lock(name):
+        with _CONTAINER_LOCKS_GUARD:
+            if name not in _ACTIVE_REUSED_CONTAINERS:
+                return False
+            _ACTIVE_REUSED_CONTAINERS.discard(name)
+        try:
+            removed = subprocess.run(
+                ["docker", "rm", "-f", name],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            return removed.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def _cleanup_all_reused_sandboxes() -> None:
+    with _CONTAINER_LOCKS_GUARD:
+        names = sorted(_ACTIVE_REUSED_CONTAINERS)
+        _ACTIVE_REUSED_CONTAINERS.clear()
+    for name in names:
+        try:
+            subprocess.run(
+                ["docker", "rm", "-f", name],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+
+
+atexit.register(_cleanup_all_reused_sandboxes)
 
 
 def _container_lock(name: str) -> threading.Lock:
@@ -418,6 +554,7 @@ def _ensure_reused_container(config: SandboxConfig, name: str) -> subprocess.Com
         started = subprocess.run(["docker", "start", name], capture_output=True, text=True, timeout=30, check=False)
         if started.returncode != 0:
             return started
+        _track_reused_container(name)
         return None
     state = subprocess.run(
         ["docker", "inspect", "-f", "{{.State.Running}}", name],
@@ -430,6 +567,7 @@ def _ensure_reused_container(config: SandboxConfig, name: str) -> subprocess.Com
         started = subprocess.run(["docker", "start", name], capture_output=True, text=True, timeout=30, check=False)
         if started.returncode != 0:
             return started
+    _track_reused_container(name)
     return None
 
 
@@ -450,10 +588,12 @@ def _run_in_reused_sandbox(
             check=False,
         )
         if res.returncode != 0 and "possible container breakout detected" in (res.stdout + res.stderr):
-            subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, check=False)
+            subprocess.run(["docker", "rm", "-f", name], capture_output=True, text=True, timeout=15, check=False)
             created = subprocess.run(build_container_create(config), capture_output=True, text=True, timeout=30, check=False)
             if created.returncode == 0:
-                subprocess.run(["docker", "start", name], capture_output=True, text=True, timeout=30, check=False)
+                started = subprocess.run(["docker", "start", name], capture_output=True, text=True, timeout=30, check=False)
+                if started.returncode == 0:
+                    _track_reused_container(name)
                 return subprocess.run(
                     build_container_exec(config, command),
                     capture_output=True,
@@ -463,7 +603,7 @@ def _run_in_reused_sandbox(
                 )
         return res
     except subprocess.TimeoutExpired as exc:
-        killed = subprocess.run(["docker", "restart", "-t", "1", name], capture_output=True, text=True, check=False)
+        killed = subprocess.run(["docker", "restart", "-t", "1", name], capture_output=True, text=True, timeout=15, check=False)
         if killed.returncode != 0 and "No such container" not in killed.stderr and "is not running" not in killed.stderr:
             raise RuntimeError(f"failed to restart container after timeout: {killed.stderr}") from exc
         raise
@@ -482,7 +622,7 @@ def run_in_sandbox(config: SandboxConfig, command: Sequence[str]) -> subprocess.
             check=False,
         )
     except subprocess.TimeoutExpired as exc:
-        killed = subprocess.run(["docker", "kill", name], capture_output=True, text=True, check=False)
+        killed = subprocess.run(["docker", "kill", name], capture_output=True, text=True, timeout=15, check=False)
         if killed.returncode != 0 and "is not running" not in killed.stderr and "No such container" not in killed.stderr:
             raise RuntimeError(f"failed to kill container after timeout: {killed.stderr}") from exc
         raise
@@ -613,6 +753,23 @@ def probe_sandbox_availability(timeout_seconds: int = 5) -> tuple[str, str] | No
 # so a workspace outside those paths fails before any workspace code runs.
 # Image resolution failures belong here too: no container ever started, so no
 # workspace code ran and the fault is the registry/cache, not the repository.
+_CONTAINER_MISSING_EXEC_RE = re.compile(
+    r'exec:\s*"([^"]+)":\s*(?:executable file not found|stat [^:\n]+:\s*no such file or directory)',
+    re.IGNORECASE,
+)
+
+
+def container_executable_missing(stderr: str) -> str | None:
+    """Return the missing binary basename when container init could not exec a requested tool."""
+    if not stderr:
+        return None
+    match = _CONTAINER_MISSING_EXEC_RE.search(stderr)
+    if match is None:
+        return None
+    name = posixpath.basename(match.group(1).strip())
+    return name or None
+
+
 _DOCKER_PROVISION_FAILURE_MARKERS = (
     # bind mount refused
     "invalid mount config",
@@ -620,7 +777,6 @@ _DOCKER_PROVISION_FAILURE_MARKERS = (
     "error while creating mount source path",
     "mounts denied",
     "is not shared from the host",
-    "oci runtime create failed",
     # image missing or unresolvable
     "unable to find image",
     "failed to resolve reference",
@@ -643,7 +799,11 @@ def docker_sandbox_unavailable(stderr: str) -> bool:
     if _docker_daemon_unavailable(stderr):
         return True
     lowered = stderr.lower()
-    return any(marker in lowered for marker in _DOCKER_PROVISION_FAILURE_MARKERS)
+    if any(marker in lowered for marker in _DOCKER_PROVISION_FAILURE_MARKERS):
+        return True
+    if container_executable_missing(stderr) is not None:
+        return False
+    return "oci runtime create failed" in lowered
 
 
 def write_sandbox_smoke_report(path: Path | None, result: dict[str, object]) -> None:

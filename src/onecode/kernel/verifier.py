@@ -774,13 +774,15 @@ def _maybe_unittest_verification_run(
 
 
 def _guarded_declared_command(command: list[str]) -> tuple[list[str], str | None, bool]:
-    from onecode.kernel.native_verifiers import native_test_runner
+    from onecode.kernel.native_verifiers import guarded_go_test_command, native_test_runner
     from onecode.kernel.native_pytest import guarded_pytest_command
 
     native = native_test_runner(command)
     if native is not None and native[0] == 'pytest':
         wrapped, token = guarded_pytest_command(command, native[1])
         return wrapped, token, False
+    if native is not None and native[0] == 'go':
+        return guarded_go_test_command(command), None, False
     is_unittest = any(command[index:index + 2] == ['-m', 'unittest'] for index in range(1, len(command) - 1))
     return guarded_unittest_command(command), None, is_unittest
 

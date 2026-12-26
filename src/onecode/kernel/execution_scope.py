@@ -65,6 +65,159 @@ _SHELL_INTERPRETER_BINARIES = frozenset({
 })
 
 
+_SEARCH_BINARIES = frozenset({"grep", "egrep", "fgrep", "rg", "ag"})
+
+_SEARCH_VALUE_FLAGS = frozenset({
+    "-m", "--max-count", "-A", "--after-context", "-B", "--before-context",
+    "-C", "--context", "-g", "--glob", "-t", "--type", "-T", "--type-not",
+    "--exclude", "--exclude-dir", "--include", "--color", "--colour",
+    "--label", "-d", "--directories", "-D", "--devices", "-j", "--threads",
+    "--max-depth", "--max-filesize", "--encoding", "--engine",
+    "--sort", "--sortr", "--path-separator",
+})
+
+_GIT_GLOBAL_VALUE_FLAGS = frozenset({
+    "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--list-cmds",
+})
+
+_GIT_PATTERN_VALUE_FLAGS = frozenset({"-S", "-G", "--grep", "--author", "--committer"})
+
+_GIT_PATTERN_EQ_PREFIXES = ("--grep=", "--author=", "--committer=", "-S", "-G")
+
+_DESTRUCTIVE_WRAPPERS = frozenset({
+    "env", "sudo", "command", "nohup", "exec", "nice", "stdbuf", "time", "timeout",
+})
+
+_READ_ONLY_OPERATORS = (">", "<", "|", ";", "&")
+
+
+def _search_pattern_arg_indices(first: str, args: Sequence[str]) -> set[int]:
+    """Return indices (within ``args``) that hold literal search patterns."""
+    if first not in _SEARCH_BINARIES:
+        return set()
+    indices: set[int] = set()
+    has_explicit_pattern = False
+    end_of_options = False
+    positional_seen = False
+    if first in {"rg", "ag"} and "--files" in args:
+        has_explicit_pattern = True
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if end_of_options:
+            if not has_explicit_pattern and not positional_seen:
+                indices.add(i)
+                positional_seen = True
+            i += 1
+            continue
+        if tok == "--":
+            end_of_options = True
+            i += 1
+            continue
+        if tok in {"-e", "--regexp"}:
+            has_explicit_pattern = True
+            if i + 1 < len(args):
+                indices.add(i + 1)
+                i += 2
+                continue
+        elif tok.startswith("--regexp=") or tok.startswith("-e="):
+            has_explicit_pattern = True
+            indices.add(i)
+        elif tok.startswith("-e") and len(tok) > 2 and not tok.startswith("--"):
+            has_explicit_pattern = True
+            indices.add(i)
+        elif tok in _SEARCH_VALUE_FLAGS or (tok == "-E" and first in {"rg", "ag"}):
+            i += 2
+            continue
+        elif tok.startswith("-"):
+            i += 1
+            continue
+        else:
+            if not has_explicit_pattern and not positional_seen:
+                indices.add(i)
+                positional_seen = True
+        i += 1
+    return indices
+
+
+def _git_pattern_arg_indices(args: Sequence[str]) -> set[int]:
+    """Return indices (within ``args``) that hold git search/filter patterns."""
+    indices: set[int] = set()
+    i = 0
+    while i < len(args):
+        tok = str(args[i])
+        if tok == "--":
+            break
+        if tok in _GIT_PATTERN_VALUE_FLAGS:
+            if i + 1 < len(args):
+                indices.add(i + 1)
+                i += 2
+                continue
+        elif any(tok.startswith(pfx) and len(tok) > len(pfx) for pfx in _GIT_PATTERN_EQ_PREFIXES):
+            indices.add(i)
+        i += 1
+    return indices
+
+
+def _arg_has_forbidden_operator(arg_str: str, *, is_pattern: bool, allow_eq_value: bool) -> bool:
+    if "\n" in arg_str or "\x00" in arg_str:
+        return True
+    if not is_pattern:
+        return any(op in arg_str for op in _READ_ONLY_OPERATORS)
+    if allow_eq_value and "=" in arg_str:
+        prefix = arg_str.split("=", 1)[0]
+        return any(op in prefix for op in _READ_ONLY_OPERATORS)
+    if allow_eq_value and (arg_str.startswith("-S") or arg_str.startswith("-G")):
+        return False
+    return False
+
+
+def _validate_git_read_only_args(args: Sequence[str]) -> tuple[bool, str]:
+    subcommand = None
+    end_of_options = False
+    i = 0
+    while i < len(args):
+        arg_str = str(args[i])
+        if not end_of_options:
+            if arg_str == "--":
+                end_of_options = True
+                i += 1
+                continue
+            if (
+                arg_str.startswith("--ext-diff")
+                or arg_str.startswith("--textconv")
+                or arg_str.startswith("--exec-path")
+                or arg_str.startswith("--paginate")
+                or arg_str == "-c"
+                or arg_str.startswith("-c=")
+                or arg_str.startswith("--config-env")
+                or arg_str == "-O"
+                or arg_str.startswith("-O=")
+                or (arg_str.startswith("-O") and len(arg_str) > 2 and not arg_str.startswith("--"))
+            ):
+                return False, f"Git external command or config override flag '{arg_str}' is forbidden in READ_ONLY execution scope."
+            if arg_str.startswith("--output") or arg_str.startswith("-o"):
+                return False, f"Git write option '{arg_str}' is forbidden in READ_ONLY execution scope."
+            if subcommand is None and arg_str in _GIT_GLOBAL_VALUE_FLAGS:
+                i += 2
+                continue
+            if subcommand is None and not arg_str.startswith("-"):
+                subcommand = arg_str.lower()
+        elif subcommand is None:
+            subcommand = arg_str.lower()
+        i += 1
+
+    if not subcommand:
+        return False, "Git command without subcommand is forbidden in READ_ONLY execution scope."
+    if subcommand not in _GIT_READ_ONLY_SUBCOMMANDS:
+        return (
+            False,
+            f"Git subcommand '{subcommand}' is forbidden in READ_ONLY execution scope. "
+            f"Only read-only subcommands ({', '.join(sorted(_GIT_READ_ONLY_SUBCOMMANDS))}) are permitted.",
+        )
+    return True, ""
+
+
 def validate_strict_read_only_command(
     command: Sequence[str] | None,
     *,
@@ -95,36 +248,42 @@ def validate_strict_read_only_command(
             "Only strict read-only inspection commands (git status/diff/log/show, ls, cat, grep, head, tail, wc, pwd, stat, file, which) are permitted.",
         )
 
-    # Reject any redirection or shell chaining operators anywhere in the arguments
-    for arg in command:
+    args = command[1:]
+    if _arg_has_forbidden_operator(first_raw, is_pattern=False, allow_eq_value=False):
+        return False, f"Shell redirection or chaining operator in '{first_raw}' is forbidden in READ_ONLY execution scope."
+
+    pattern_indices = (
+        _git_pattern_arg_indices(args)
+        if first == "git"
+        else _search_pattern_arg_indices(first, args)
+    )
+    for idx, arg in enumerate(args):
         arg_str = str(arg)
-        if any(op in arg_str for op in (">", "<", "|", ";", "&", "\n")):
+        is_pattern = idx in pattern_indices
+        allow_eq_value = is_pattern and (arg_str.startswith("--") or arg_str.startswith("-e=") or (
+            first == "git" and (arg_str.startswith("-S") or arg_str.startswith("-G"))
+        ))
+        if _arg_has_forbidden_operator(arg_str, is_pattern=is_pattern, allow_eq_value=allow_eq_value):
             return False, f"Shell redirection or chaining operator in '{arg_str}' is forbidden in READ_ONLY execution scope."
 
     # Reject external preprocessor or command execution options (F03)
-    for arg in command[1:]:
+    for arg in args:
         arg_str = str(arg)
+        if arg_str == "--":
+            break
         if arg_str.startswith("--pre") or arg_str.startswith("--hostname-bin") or arg_str in {"--search-zip", "-z"}:
             return False, f"External preprocessor or binary execution flag '{arg_str}' is forbidden in READ_ONLY execution scope."
-        if (
-            arg_str.startswith("--ext-diff")
-            or arg_str.startswith("--textconv")
-            or arg_str.startswith("--exec-path")
-            or arg_str.startswith("--paginate")
-            or arg_str == "-c"
-            or arg_str.startswith("-c=")
-            or arg_str.startswith("--config-env")
-            or arg_str == "-O"
-            or arg_str.startswith("-O=")
-            or (arg_str.startswith("-O") and len(arg_str) > 2 and not arg_str.startswith("--"))
-        ):
-            return False, f"Git external command or config override flag '{arg_str}' is forbidden in READ_ONLY execution scope."
-        if first in {"grep", "rg"} and (
+        if first in _SEARCH_BINARIES and (
             arg_str in {"-f", "--file"}
             or arg_str.startswith("--file=")
             or (arg_str.startswith("-f") and not arg_str.startswith("-F") and len(arg_str) > 2 and not arg_str.startswith("--"))
         ):
             return False, f"Pattern file flag '{arg_str}' is forbidden in READ_ONLY execution scope. Pass patterns directly as string literals."
+
+    if first == "git":
+        ok, err = _validate_git_read_only_args(args)
+        if not ok:
+            return False, err
 
     # Reject reading sensitive secrets in READ_ONLY scope (F02)
     from onecode.kernel.path_guard import PathGuard
@@ -135,25 +294,6 @@ def validate_strict_read_only_command(
     )
     if sensitive_reason:
         return False, f"Sensitive read forbidden in READ_ONLY execution scope: {sensitive_reason}."
-
-    if first == "git":
-        subcommand = None
-        for arg in command[1:]:
-            arg_str = str(arg)
-            if arg_str.startswith("--output") or arg_str.startswith("-o"):
-                return False, f"Git write option '{arg_str}' is forbidden in READ_ONLY execution scope."
-            if not arg_str.startswith("-") and subcommand is None:
-                subcommand = arg_str.lower()
-
-        if not subcommand:
-            return False, "Git command without subcommand is forbidden in READ_ONLY execution scope."
-
-        if subcommand not in _GIT_READ_ONLY_SUBCOMMANDS:
-            return (
-                False,
-                f"Git subcommand '{subcommand}' is forbidden in READ_ONLY execution scope. "
-                f"Only read-only subcommands ({', '.join(sorted(_GIT_READ_ONLY_SUBCOMMANDS))}) are permitted.",
-            )
 
     return True, ""
 
@@ -205,71 +345,108 @@ def is_catastrophic_command(command: Sequence[str] | None) -> bool:
     return False
 
 
+def _is_shell_wrapper(command: Sequence[str] | None) -> bool:
+    if not command or len(command) < 3:
+        return False
+    exe = posixpath.basename(str(command[0]).strip()).lower()
+    flag = str(command[1])
+    return exe in _SHELL_INTERPRETER_BINARIES and flag.startswith("-") and not flag.startswith("--") and "c" in flag
+
+
+def _unwrap_destructive_wrappers(tokens: list[str]) -> list[str]:
+    cur = list(tokens)
+    while cur:
+        head = posixpath.basename(cur[0].lower())
+        if head not in _DESTRUCTIVE_WRAPPERS:
+            break
+        cur = cur[1:]
+        if head == "env":
+            while cur and (cur[0].startswith("-") or "=" in cur[0]):
+                cur = cur[1:]
+        elif head == "timeout":
+            while cur and cur[0].startswith("-"):
+                cur = cur[1:]
+            if cur and re.fullmatch(r"\d+(?:\.\d+)?[smhd]?", cur[0].lower()):
+                cur = cur[1:]
+        else:
+            while cur and cur[0].startswith("-"):
+                cur = cur[1:]
+    return cur
+
+
+def _eval_destructive_tokens(raw_tokens: list[str], raw_segment: str) -> bool:
+    tokens = _unwrap_destructive_wrappers([t.lower() for t in raw_tokens if t])
+    if not tokens:
+        return False
+    first = posixpath.basename(tokens[0])
+    if first in _DESTRUCTIVE_COMMANDS:
+        return True
+    if first == "xargs" and any(tok in {"rm", "unlink", "shred"} for tok in tokens[1:]):
+        return True
+    if first == "find":
+        if "-delete" in tokens or ("-exec" in tokens and any(tok in {"rm", "unlink"} for tok in tokens)):
+            return True
+    if first == "rsync" and any("--delete" in tok for tok in tokens[1:]):
+        return True
+    if first == "tar" and "--remove-files" in tokens[1:]:
+        return True
+    if first == "chmod" and any("-r" in tok for tok in tokens[1:]) and any("000" in tok for tok in tokens[1:]):
+        return True
+    if first in {"python", "python3", "perl", "node", "ruby"}:
+        if any(flag in tokens[1:] for flag in {"-c", "-e"}):
+            if _DESTRUCTIVE_SCRIPT_PATTERNS.search(raw_segment):
+                return True
+    if first == "git" and len(tokens) > 1:
+        idx = 1
+        while idx < len(tokens):
+            tok = tokens[idx]
+            if tok in {g.lower() for g in _GIT_GLOBAL_VALUE_FLAGS}:
+                idx += 2
+                continue
+            if tok.startswith("-"):
+                idx += 1
+                continue
+            break
+        if idx < len(tokens):
+            git_sub = tokens[idx]
+            rest = tokens[idx + 1:]
+            if git_sub == "reset" and any(arg in {"--hard", "hard", "--merge"} for arg in rest):
+                return True
+            if git_sub == "clean" and any("-f" in arg for arg in rest):
+                return True
+            if git_sub == "checkout" and any(arg in {".", "-f", "--force"} for arg in rest):
+                return True
+            if git_sub == "restore" and any(arg in {".", "--worktree", "--staged"} for arg in rest):
+                return True
+            if git_sub == "stash" and any(arg in {"drop", "clear"} for arg in rest):
+                return True
+            if git_sub == "branch" and any(arg == "-d" for arg in rest):
+                return True
+            if git_sub == "push" and any(
+                arg in {"--force", "-f", "--force-with-lease"} or arg.startswith("+") for arg in rest
+            ):
+                return True
+    return False
+
+
 def is_destructive_command(command: Sequence[str] | None) -> bool:
     """Detect destructive shell commands that could wipe workspaces, reset git state, or kill system processes."""
-    cmd_str = _extract_command_string(command)
-    if not cmd_str:
+    if not command:
         return False
 
     if is_catastrophic_command(command):
         return True
 
-    # Check for shell redirection clobber / truncation: : > file
+    if not _is_shell_wrapper(command):
+        return _eval_destructive_tokens([str(t) for t in command], " ".join(str(t) for t in command))
+
+    cmd_str = str(command[2])
     if re.search(r"(^|[;&|])\s*:\s*>\s*\S+", cmd_str):
         return True
 
-    sub_cmds = re.split(r"[;&|\n]+", cmd_str)
-    for sub in sub_cmds:
-        tokens = [t.lower() for t in re.findall(r"[^\s;|<>&\"']+", sub)]
-        if not tokens:
-            continue
-
-        first = posixpath.basename(tokens[0])
-        if first in _DESTRUCTIVE_COMMANDS:
-            return True
-
-        if first == "xargs" and any(tok in {"rm", "unlink", "shred"} for tok in tokens[1:]):
-            return True
-
-        if first == "find":
-            if "-delete" in tokens or ("-exec" in tokens and any(tok in {"rm", "unlink"} for tok in tokens)):
-                return True
-
-        if first in {"rsync"} and any("--delete" in tok for tok in tokens[1:]):
-            return True
-
-        if first in {"tar"} and "--remove-files" in tokens[1:]:
-            return True
-
-        if first == "chmod" and any("-r" in tok for tok in tokens[1:]) and any("000" in tok for tok in tokens[1:]):
-            return True
-
-        # Destructive inline interpreter execution
-        if first in {"python", "python3", "perl", "node", "ruby"}:
-            if any(flag in tokens[1:] for flag in {"-c", "-e"}):
-                if _DESTRUCTIVE_SCRIPT_PATTERNS.search(sub):
-                    return True
-
-        # Git destructive operations
-        if first == "git" and len(tokens) > 1:
-            git_sub = tokens[1]
-            if git_sub == "reset" and any(arg in {"--hard", "hard", "--merge"} for arg in tokens[2:]):
-                return True
-            if git_sub == "clean" and any("-f" in arg for arg in tokens[2:]):
-                return True
-            if git_sub == "checkout" and any(arg in {".", "-f", "--force"} for arg in tokens[2:]):
-                return True
-            if git_sub == "restore" and any(arg in {".", "--worktree", "--staged"} for arg in tokens[2:]):
-                return True
-            if git_sub == "stash" and any(arg in {"drop", "clear"} for arg in tokens[2:]):
-                return True
-            if git_sub == "branch" and any(arg in {"-d", "-d"} for arg in tokens[2:]):
-                return True
-            if git_sub == "push":
-                if any(arg in {"--force", "-f", "--force-with-lease"} or arg.startswith("+") for arg in tokens[2:]):
-                    return True
-
-        if "rm" in tokens and any(arg in {"-rf", "-fr", "-r", "-f"} or arg == "rm" for arg in tokens):
+    for sub in re.split(r"[;&|\n]+", cmd_str):
+        tokens = [t for t in re.findall(r"[^\s;|<>&\"']+", sub)]
+        if tokens and _eval_destructive_tokens(tokens, sub):
             return True
 
     return False

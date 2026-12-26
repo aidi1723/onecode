@@ -19,6 +19,7 @@ from onecode.kernel.terminal_observations import (
     get_governance_mode,
     is_governance_enabled,
     is_inspection_command as _is_inspection_command,
+    is_masked_failing_pipeline_observation,
     is_substantive_execution_failure,
     is_unavailable_pytest_observation,
     iter_workspace_impl_files,
@@ -391,6 +392,47 @@ def _post_failure_convergence_hint(steps: Sequence[Any], failure: Any, max_turns
                 "and reserve at least 1 turn to re-run verification.")
     return ""
 
+def _post_edit_command_directive(latest_cmd: Any, unavailable_runners: frozenset[str] | set[str]) -> str | None:
+    if latest_cmd.observation.exit_code == 0 and not _command_reports_missing_test(latest_cmd.observation):
+        if is_masked_failing_pipeline_observation(latest_cmd):
+            return (
+                "Status Directive: The latest piped shell command exited 0, but its output contains failure or "
+                "traceback markers masked by the pipe. Do not treat this as passing verification; re-run the "
+                "command directly without shell pipes (or with 'set -o pipefail') to observe the true exit code."
+            )
+        if _is_inspection_command(latest_cmd.action.command):
+            runner_ex = (
+                "an explicitly selected available runner or permitted reproduction command"
+                if "pytest" in unavailable_runners
+                else "pytest, python -c"
+            )
+            return (
+                "Status Directive: Inspection command completed (exit code 0). "
+                "If you need to make further adjustments, apply them with 'patch' or 'write_file'. "
+                "Once changes are complete, run a verification test or reproduction command "
+                f"(e.g. {runner_ex}) to verify your fix before submitting 'finish'."
+            )
+        return (
+            "Status Directive: Your latest command succeeded (exit code 0) after your changes. "
+            "Confirm the declared acceptance checks passed on the current source version before submitting 'finish'. "
+            "A successful command alone does not establish complete acceptance."
+        )
+    if is_unavailable_pytest_observation(latest_cmd):
+        return (
+            "Status Directive: The requested pytest runner is unavailable. No tests were verified. "
+            "Keep the original diagnostic and explicitly choose an available validation method "
+            "for the intended scope; a different runner is not automatically equivalent."
+        )
+    if latest_cmd.observation.exit_code is not None and latest_cmd.observation.exit_code != 0:
+        return (
+            f"Status Directive: Your latest command exited with code {latest_cmd.observation.exit_code}. "
+            "Inspect the failure output, adjust the implementation with 'patch' for targeted fixes. "
+            "Do not rewrite the entire file with 'write_file' if only a small targeted fix is needed. "
+            "Then run verification tests to confirm your fix."
+        )
+    return None
+
+
 def _status_directive_post_edit(
     steps: Sequence[Any],
     *,
@@ -507,37 +549,8 @@ def _status_directive_post_edit(
                 "If a verifier fails, inspect its feedback and repair within the remaining budget.")
     if cmds_after:
         latest_cmd = cmds_after[-1]
-        if latest_cmd.observation.exit_code == 0 and not _command_reports_missing_test(latest_cmd.observation):
-            if _is_inspection_command(latest_cmd.action.command):
-                runner_ex = (
-                    "an explicitly selected available runner or permitted reproduction command"
-                    if "pytest" in unavailable_runners
-                    else "pytest, python -c"
-                )
-                return (
-                    "Status Directive: Inspection command completed (exit code 0). "
-                    "If you need to make further adjustments, apply them with 'patch' or 'write_file'. "
-                    "Once changes are complete, run a verification test or reproduction command "
-                    f"(e.g. {runner_ex}) to verify your fix before submitting 'finish'."
-                )
-            return (
-                "Status Directive: Your latest command succeeded (exit code 0) after your changes. "
-                "Confirm the declared acceptance checks passed on the current source version before submitting 'finish'. "
-                "A successful command alone does not establish complete acceptance."
-            )
-        if is_unavailable_pytest_observation(latest_cmd):
-            return (
-                "Status Directive: The requested pytest runner is unavailable. No tests were verified. "
-                "Keep the original diagnostic and explicitly choose an available validation method "
-                "for the intended scope; a different runner is not automatically equivalent."
-            )
-        if latest_cmd.observation.exit_code is not None and latest_cmd.observation.exit_code != 0:
-            return (
-                f"Status Directive: Your latest command exited with code {latest_cmd.observation.exit_code}. "
-                "Inspect the failure output, adjust the implementation with 'patch' for targeted fixes. "
-                "Do not rewrite the entire file with 'write_file' if only a small targeted fix is needed. "
-                "Then run verification tests to confirm your fix."
-            )
+        if (cmd_dir := _post_edit_command_directive(latest_cmd, unavailable_runners)) is not None:
+            return cmd_dir
     verify_phrase = (
         "with an explicitly selected available runner or permitted reproduction command"
         if "pytest" in unavailable_runners
@@ -582,6 +595,13 @@ def _post_edit_operation_failures(steps: Sequence[Any]) -> list[Any]:
         if is_substantive_execution_failure(step):
             if step.action.action_type == "command" and any(success_resolves_failure(step, later) for later in successful_commands):
                 continue
+            if (
+                step.action.action_type == "command"
+                and not observed_mutation_paths(fields)
+                and bool(successful_commands)
+                and _is_inline_python_syntax_error(step, logical)
+            ):
+                continue
             unresolved.append(step)
             if effective_mutation_paths(fields):
                 break
@@ -589,6 +609,8 @@ def _post_edit_operation_failures(steps: Sequence[Any]) -> list[Any]:
         if effective_mutation_paths(fields):
             break
         if step.action.action_type == "command" and obs.status == "ok" and obs.exit_code == 0:
+            if is_masked_failing_pipeline_observation(step):
+                continue
             evidence = getattr(step, 'evidence', None) or {}
             run = step_verification_run(step)
             if 'verification_run' in evidence:
@@ -1161,6 +1183,91 @@ def _is_tautological_assert_node(node: Any, *, bound_constants: frozenset[str] =
         return True
     return _is_constant_ast_expr(test, bound_constants=bound_constants)
 
+def _is_inline_python_syntax_error(step: Any, logical: tuple[str, ...]) -> bool:
+    """True only for unexecuted compile-time SyntaxError/IndentationError in `python -c`."""
+    if not logical or not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?", Path(logical[0]).name.lower()):
+        return False
+    args = list(logical[1:])
+    while args and args[0] in {"-B", "-I", "-P", "-u"}:
+        args.pop(0)
+    if len(args) < 2 or args[0] != "-c":
+        return False
+    obs = step.observation
+    if getattr(obs, "exit_code", None) != 1:
+        return False
+    stderr = str(getattr(obs, "stderr", "") or "")
+    if 'File "<string>", line ' not in stderr:
+        return False
+    if "Traceback (most recent call last):" in stderr:
+        return False
+    if not re.search(r"^(?:SyntaxError|IndentationError):", stderr, re.MULTILINE):
+        return False
+    file_refs = re.findall(r'File "([^"]+)"', stderr)
+    return bool(file_refs) and all(ref == "<string>" for ref in file_refs)
+
+
+_PROJECT_TEST_SCRIPTS = frozenset({"bin/test", "tests/runtests.py", "runtests.py"})
+_PROJECT_TEST_MULTIWORD = (
+    ("make", "test"),
+    ("pnpm", "test"),
+    ("yarn", "test"),
+    ("bun", "test"),
+    ("deno", "test"),
+    ("rake", "test"),
+    ("mvn", "test"),
+    ("./gradlew", "test"),
+    ("gradlew", "test"),
+)
+
+
+def _is_project_test_script_command(command: tuple[str, ...]) -> bool:
+    """Recognize common repository test script entrypoints without shell parsing."""
+    if not command:
+        return False
+    head = Path(command[0]).name.lower()
+    raw_head = command[0].replace("\\", "/").lstrip("./").lower()
+    if raw_head in _PROJECT_TEST_SCRIPTS:
+        return True
+    if head in {"ctest", "tox", "nox", "rspec"}:
+        return True
+    if head == "bundle" and tuple(str(x).lower() for x in command[1:3]) == ("exec", "rspec"):
+        return True
+    if len(command) >= 2 and (head, str(command[1]).lower()) in _PROJECT_TEST_MULTIWORD:
+        return True
+    if len(command) >= 2 and (raw_head, str(command[1]).lower()) in _PROJECT_TEST_MULTIWORD:
+        return True
+    if not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?", head):
+        return False
+    args = list(command[1:])
+    while args and args[0] in {"-B", "-I", "-P", "-u"}:
+        args.pop(0)
+    if not args or args[0] == "-c":
+        return False
+    if args[0] == "-m" and len(args) >= 2:
+        return args[1] in {"doctest", "tox", "nox"}
+    script = args[0].replace("\\", "/").lstrip("./")
+    if script in _PROJECT_TEST_SCRIPTS:
+        return True
+    if script in {"manage.py", "setup.py"} and len(args) >= 2 and args[1] == "test":
+        return True
+    parts = script.split("/")
+    base = parts[-1].lower()
+    return base.endswith(".py") and (base.startswith("test_") or "tests" in parts[:-1])
+
+
+def _is_guarded_assertion_raise(tree: Any) -> bool:
+    import ast
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.If, ast.Try, ast.For, ast.AsyncFor, ast.While)):
+            for child in ast.walk(node):
+                if isinstance(child, ast.Raise) and child.exc is not None:
+                    exc = child.exc.func if isinstance(child.exc, ast.Call) else child.exc
+                    if isinstance(exc, ast.Name) and exc.id == "AssertionError":
+                        return True
+    return False
+
+
 def _has_inline_python_assert(command: tuple[str, ...]) -> bool:
     import ast
 
@@ -1175,8 +1282,6 @@ def _has_inline_python_assert(command: tuple[str, ...]) -> bool:
         tree = ast.parse(args[1])
     except SyntaxError:
         return False
-    # Reject constant/tautological asserts (`assert True`, `assert 2 + 2 == 4`, `assert [1]`,
-    # `x = 1; assert x == 1`) while keeping real runtime checks (`assert solve() == 42`) and `assert False`.
     bound_constants: set[str] = set()
     for stmt in tree.body:
         if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 and isinstance(stmt.targets[0], ast.Name):
@@ -1185,15 +1290,49 @@ def _has_inline_python_assert(command: tuple[str, ...]) -> bool:
                 bound_constants.add(target_name)
             else:
                 bound_constants.discard(target_name)
-        elif isinstance(stmt, ast.Assert) and not _is_tautological_assert_node(
-            stmt, bound_constants=frozenset(bound_constants)
-        ):
+    frozen_bounds = frozenset(bound_constants)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assert) and not _is_tautological_assert_node(node, bound_constants=frozen_bounds):
             return True
-    return False
+    return _is_guarded_assertion_raise(tree)
+
 
 def _is_test_command(command: tuple[str, ...]) -> bool:
-    """Recognize a runner invocation or a direct inline Python assertion."""
-    return _test_command_runner(command) is not None or _has_inline_python_assert(command)
+    """Recognize a runner invocation, project test script, or inline Python assertion."""
+    return (
+        _test_command_runner(command) is not None
+        or _has_inline_python_assert(command)
+        or _is_project_test_script_command(command)
+    )
+
+
+def _parse_project_script_counts(stdout: str, stderr: str, exit_code: int) -> tuple[int, int] | None:
+    text = f"{stdout}\n{stderr}"
+    lowered = text.lower()
+    if exit_code == 0 and re.search(
+        r"(?:^\s*(?:FAIL:|ERROR:|FAILED\s*\(|Traceback \(most recent call last\):)|\b(?:ran 0 tests|0 passed|no tests ran|collected 0 items)\b)",
+        text,
+        re.MULTILINE | re.IGNORECASE,
+    ):
+        return None
+    sympy_match = re.search(
+        r"tests finished:\s*(\d+)\s+passed(?:,\s*(\d+)\s+failed)?(?:,\s*(\d+)\s+exceptions?)?",
+        lowered,
+    )
+    if sympy_match:
+        passed = int(sympy_match.group(1))
+        failed = int(sympy_match.group(2) or 0) + int(sympy_match.group(3) or 0)
+        total = passed + failed
+        if total <= 0 or (exit_code == 0 and failed > 0) or (exit_code != 0 and failed == 0):
+            return None
+        return passed, total
+    from onecode.kernel.verifier import parse_unittest_assertion_counts
+
+    ut_counts = parse_unittest_assertion_counts(stdout, stderr, exit_code)
+    if ut_counts is not None:
+        return ut_counts
+    return (1, 1) if exit_code == 0 else (0, 1)
+
 
 def _parse_test_assertion_counts(
     command: tuple[str, ...],
@@ -1206,6 +1345,8 @@ def _parse_test_assertion_counts(
         return None
     runner = _test_command_runner(command)
     if runner is None:
+        if _is_project_test_script_command(command):
+            return _parse_project_script_counts(stdout, stderr, exit_code)
         return (1, 1) if exit_code == 0 else (0, 1)
     text = f"{stdout}\n{stderr}"
     if exit_code == 0 and re.search(r"^\s*(?:FAIL:|ERROR:|FAILED\s|ERROR\s)", text, re.MULTILINE):

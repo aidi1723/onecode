@@ -28,6 +28,42 @@ def _parse_node_test_counts(text: str, exit_code: int) -> tuple[int, int] | None
     return passed, total
 
 
+def _parse_vitest_counts(text: str, exit_code: int) -> tuple[int, int] | None:
+    summaries = re.findall(r'^\s*Tests\s+([^\n:]+?)\s*\((\d+)\)\s*$', text, re.MULTILINE)
+    if len(summaries) != 1:
+        return None
+    body, total_str = summaries[0]
+    total = int(total_str)
+    entries = re.findall(r'(\d+)\s+(passed|failed|skipped|todo)', body)
+    if not entries:
+        return None
+    labels = {label: int(count) for count, label in entries}
+    if len(labels) != len(entries) or sum(labels.values()) != total:
+        return None
+    passed = labels.get('passed', 0)
+    failed = labels.get('failed', 0)
+    if (exit_code == 0 and failed > 0) or (exit_code != 0 and failed == 0):
+        return None
+    return passed, total
+
+
+def _parse_mocha_counts(text: str, exit_code: int) -> tuple[int, int] | None:
+    passing_rows = re.findall(r'^\s*(\d+)\s+passing\s*\([^)\n]+\)\s*$', text, re.MULTILINE)
+    if len(passing_rows) != 1:
+        return None
+    failing_rows = re.findall(r'^\s*(\d+)\s+failing\s*$', text, re.MULTILINE)
+    pending_rows = re.findall(r'^\s*(\d+)\s+pending\s*$', text, re.MULTILINE)
+    if len(failing_rows) > 1 or len(pending_rows) > 1:
+        return None
+    passing = int(passing_rows[0])
+    failing = int(failing_rows[0]) if failing_rows else 0
+    pending = int(pending_rows[0]) if pending_rows else 0
+    total = passing + failing + pending
+    if (exit_code == 0 and failing > 0) or (exit_code != 0 and failing == 0):
+        return None
+    return passing, total
+
+
 def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: int) -> tuple[int, int] | None:
     text = stdout + '\n' + stderr
     if runner == 'node':
@@ -91,7 +127,11 @@ def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: i
     elif runner == 'npm':
         summaries = re.findall(r'^Tests:\s*(.+)$', text, re.MULTILINE)
         if not summaries:
-            return _parse_node_test_counts(text, exit_code)
+            return (
+                _parse_node_test_counts(text, exit_code)
+                or _parse_vitest_counts(text, exit_code)
+                or _parse_mocha_counts(text, exit_code)
+            )
         if len(summaries) != 1:
             return None
         entries = re.findall(r'(\d+)\s+(passed|failed|skipped|todo|total)', summaries[0])

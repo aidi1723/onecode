@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path, PurePosixPath
 import re
 import sys
@@ -114,13 +115,105 @@ def _package_json_test_script(workspace: Path) -> str:
     return test_script.strip() if isinstance(test_script, str) else ''
 
 
+_JS_TEST_EXTENSIONS = ('.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx')
+_KNOWN_JS_TEST_RUNNERS = (
+    'jest', 'vitest', 'mocha', 'ava', 'tap', 'uvu', 'jasmine', 'karma',
+    'playwright', 'cypress', 'node --test', 'bun test', 'deno test',
+)
+_PYTHON_PROJECT_MARKERS = (
+    'pyproject.toml', 'setup.py', 'setup.cfg', 'pytest.ini', 'tox.ini', 'manage.py',
+)
+_PYTEST_CONFIG_HEADER_RE = re.compile(r'(?im)^\s*\[(?:tool\.pytest(?:\.ini_options)?|pytest)\]')
+
+
+def _has_python_project_markers(workspace: Path, tests: Sequence[str]) -> bool:
+    if any((workspace / name).is_file() for name in _PYTHON_PROJECT_MARKERS):
+        return True
+    if (workspace / 'tests' / 'runtests.py').is_file():
+        return True
+    return any(rel.endswith('.py') for rel in tests)
+
+
+def _has_custom_python_runner_config(workspace: Path) -> bool:
+    if any(
+        (workspace / rel).is_file()
+        for rel in ('tests/runtests.py', 'tests/conftest.py', 'conftest.py', 'pytest.ini')
+    ):
+        return True
+    for cfg in ('pyproject.toml', 'setup.cfg', 'tox.ini'):
+        if (workspace / cfg).is_file() and _PYTEST_CONFIG_HEADER_RE.search(_bounded_read_text(workspace, cfg)):
+            return True
+    return False
+
+
+def should_fallback_to_python_unittest(workspace: Path) -> bool:
+    """Return True only when a blind `unittest discover -s tests` fallback is appropriate."""
+    if not (workspace / 'tests').is_dir():
+        return False
+    if _has_custom_python_runner_config(workspace):
+        return False
+    from onecode.kernel.workspace_observation import bounded_workspace_manifest
+
+    manifest = bounded_workspace_manifest(workspace, impl_limit=400, test_limit=16)
+    if manifest['scan_truncated'] or manifest['listing_truncated']:
+        return False
+    tests = list(manifest.get('tests') or [])
+    if tests and not any(rel.endswith('.py') for rel in tests):
+        return False
+    return True
+
+
+def _bounded_has_rust_tests(workspace: Path, *, limit: int = 200) -> bool:
+    from onecode.kernel.workspace_observation import IGNORED_OBSERVATION_DIRS
+
+    scanned = 0
+    for root_name in ('tests', 'src'):
+        base = workspace / root_name
+        if not base.is_dir():
+            continue
+        for current, dirs, files in os.walk(base):
+            dirs[:] = sorted(d for d in dirs if d not in IGNORED_OBSERVATION_DIRS and not d.startswith('.'))
+            for name in sorted(files):
+                if not name.endswith('.rs'):
+                    continue
+                scanned += 1
+                if root_name == 'tests':
+                    return True
+                rel = (Path(current) / name).relative_to(workspace).as_posix()
+                text = _bounded_read_text(workspace, rel)
+                if '#[test]' in text or '#[cfg(test)]' in text:
+                    return True
+                if scanned >= limit:
+                    return False
+    return False
+
+
+def _bounded_has_go_tests(workspace: Path, *, limit: int = 200) -> bool:
+    from onecode.kernel.workspace_observation import IGNORED_OBSERVATION_DIRS
+
+    scanned = 0
+    for current, dirs, files in os.walk(workspace):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_OBSERVATION_DIRS and not d.startswith('.'))
+        for name in sorted(files):
+            if name.endswith('_test.go'):
+                return True
+            scanned += 1
+            if scanned >= limit:
+                return False
+    return False
+
+
 def detect_default_workspace_verifier(workspace: Path, *, timeout_ms: int = 60000) -> VerifierSpec | None:
     """Detect the narrowest default native verifier for a workspace without shell execution."""
     from onecode.kernel.terminal_prompt_projection import _detect_workspace_unittest_hint
     from onecode.kernel.verifier import VerifierSpec
     from onecode.kernel.workspace_observation import bounded_workspace_manifest
 
-    if (workspace / 'tests').is_dir() and _detect_workspace_unittest_hint(workspace):
+    if (
+        (workspace / 'tests').is_dir()
+        and not _has_custom_python_runner_config(workspace)
+        and _detect_workspace_unittest_hint(workspace)
+    ):
         return VerifierSpec(
             'python-unittest',
             [sys.executable, '-m', 'unittest', 'discover', '-s', 'tests'],
@@ -132,10 +225,15 @@ def detect_default_workspace_verifier(workspace: Path, *, timeout_ms: int = 6000
     tests = list(manifest.get('tests') or [])
     impls = list(manifest.get('implementation') or [])
     test_script = _package_json_test_script(workspace)
+    has_js_tests = any(rel.endswith(_JS_TEST_EXTENSIONS) for rel in tests)
+    has_python_project = _has_python_project_markers(workspace, tests)
 
-    if test_script.startswith('node --test') or any(
+    has_node_test_files = any(
         rel.endswith(('.mjs', '.cjs', '.js')) and 'node:test' in _bounded_read_text(workspace, rel)
         for rel in tests
+    )
+    if has_node_test_files or (
+        test_script.startswith('node --test') and (has_js_tests or not has_python_project)
     ):
         return VerifierSpec('node-test', ['node', '--test'], '.', timeout_ms)
 
@@ -146,16 +244,44 @@ def detect_default_workspace_verifier(workspace: Path, *, timeout_ms: int = 6000
             and any(marker in _bounded_read_text(workspace, rel) for marker in ('#[test]', '#[cfg(test)]'))
             for rel in impls
         )
-        if has_rs_tests or has_inline_rs_tests:
+        if has_rs_tests or has_inline_rs_tests or (
+            manifest['scan_truncated'] and _bounded_has_rust_tests(workspace)
+        ):
             return VerifierSpec('cargo-test', ['cargo', 'test'], '.', timeout_ms)
 
-    if (workspace / 'go.mod').is_file() and any(rel.endswith('_test.go') for rel in tests):
+    if (workspace / 'go.mod').is_file() and (
+        any(rel.endswith('_test.go') for rel in tests)
+        or (manifest['scan_truncated'] and _bounded_has_go_tests(workspace))
+    ):
         return VerifierSpec('go-test', ['go', 'test', './...'], '.', timeout_ms)
 
-    if test_script and 'no test specified' not in test_script.lower() and tests:
+    lower_script = test_script.lower()
+    if (
+        test_script
+        and 'no test specified' not in lower_script
+        and (
+            has_js_tests
+            or (
+                not has_python_project
+                and any(runner in lower_script for runner in _KNOWN_JS_TEST_RUNNERS)
+            )
+        )
+    ):
         return VerifierSpec('npm-test', ['npm', 'test'], '.', timeout_ms)
 
     return None
+
+
+def guarded_go_test_command(command: Sequence[str]) -> list[str]:
+    """Ensure declared or invoked `go test` emits per-test lines parseable by count checks."""
+    parsed = native_test_runner(command)
+    if parsed is None or parsed[0] != 'go':
+        return list(command)
+    args = parsed[1]
+    scan = args[:args.index('--')] if '--' in args else args
+    if '-v' in scan or '-json' in scan:
+        return list(command)
+    return [command[0], command[1], '-v', *command[2:]]
 
 
 def native_completed_verdict(command: Sequence[str], code: int, stdout: str, stderr: str,
