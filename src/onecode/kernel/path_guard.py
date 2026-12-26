@@ -57,7 +57,8 @@ def require_allowed_workspace(workspace: Path, *, allow_unconfigured: bool = Fal
 
 
 _INTERRUPTED_WRITE = re.compile(r"\A\.onecode-tmp-[0-9a-f]{8}-")
-_ABSOLUTE_PATH_TOKEN = re.compile(r"(?<![\w.:-])(?:~|/)[^\s\";|&<>()']*")
+_ABSOLUTE_PATH_TOKEN = re.compile(r"(?<![\w.:-])(?:~|/)[^\s\"\\;|&<>()'`]*")
+_STANDARD_SHEBANG_INTERPRETERS = frozenset({"/bin/sh", "/bin/bash", "/usr/bin/env"})
 
 
 def _read_path_coordinates(workspace_root: Path, relative_path: str) -> tuple[Path, str]:
@@ -219,9 +220,16 @@ class PathGuard:
         for index, part in enumerate(argv):
             if not isinstance(part, str) or not part:
                 continue
-            for token in _ABSOLUTE_PATH_TOKEN.findall(part):
+            for match in _ABSOLUTE_PATH_TOKEN.finditer(part):
+                token = match.group(0)
                 if index == 0 and token == part:
                     # The executable itself is commonly an absolute path.
+                    continue
+                if (
+                    token in _STANDARD_SHEBANG_INTERPRETERS
+                    and match.start() >= 2
+                    and part[match.start() - 2 : match.start()] == "#!"
+                ):
                     continue
                 candidate = Path(token).expanduser()
                 try:

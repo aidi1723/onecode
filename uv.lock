@@ -383,7 +383,7 @@ wheels = [
 
 [[package]]
 name = "onecode-kernel"
-version = "1.9.3"
+version = "1.9.4"
 source = { editable = "." }
 
 [package.optional-dependencies]

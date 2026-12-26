@@ -20,6 +20,7 @@ from onecode.kernel.protected_test_snapshot import snapshot_protected_tests
 from onecode.kernel.runner_counts import parse_native_test_counts
 from onecode.kernel.sandbox import (
     SandboxConfig,
+    _expected_mount_fingerprint,
     build_container_exec,
     build_docker_command,
     cleanup_workspace_sandbox,
@@ -198,16 +199,61 @@ class SandboxEnvAndLifecycleTests(unittest.TestCase):
                     "PYTHON_CPU_COUNT=2",
                 ):
                     self.assertIn(expected, cmd)
-            # Default tmpfs contract preserved for non-Go workspaces.
+            # Default tmpfs & PATH contracts preserved for non-Go/non-Rust workspaces.
             self.assertIn("/tmp:rw,noexec,nosuid,size=64m", run_cmd)
-            self.assertNotIn("/tmp/go-build:rw,nosuid,nodev,size=128m", run_cmd)
+            self.assertNotIn("/tmp/go-build:rw,exec,nosuid,nodev,size=128m", run_cmd)
+            self.assertIn("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", run_cmd)
+            fp_plain = _expected_mount_fingerprint(cfg)
+
+            golang_img_cmd = build_docker_command(SandboxConfig(workspace=ws, image="golang:1.22-alpine"), ["go", "version"])
+            self.assertTrue(any(p.startswith("PATH=") and "/usr/local/go/bin" in p for p in golang_img_cmd))
+            rust_img_cmd = build_docker_command(SandboxConfig(workspace=ws, image="rust:1.80-slim"), ["cargo", "--version"])
+            self.assertTrue(any(p.startswith("PATH=") and "/usr/local/cargo/bin" in p for p in rust_img_cmd))
 
             (ws / "go.mod").write_text("module example.com/demo\n", encoding="utf-8")
             go_run = build_docker_command(cfg, ["go", "test", "./..."])
             go_exec = build_container_exec(cfg, ["go", "test", "./..."])
-            self.assertIn("/tmp/go-build:rw,nosuid,nodev,size=128m", go_run)
+            self.assertIn("/tmp:rw,noexec,nosuid,size=64m", go_run)
+            self.assertIn("/tmp/go-build:rw,exec,nosuid,nodev,size=128m", go_run)
             self.assertIn("GOTMPDIR=/tmp/go-build", go_run)
             self.assertIn("GOTMPDIR=/tmp/go-build", go_exec)
+            self.assertTrue(any(p.startswith("PATH=") and "/usr/local/go/bin" in p for p in go_run))
+            fp_go = _expected_mount_fingerprint(cfg)
+            self.assertNotEqual(fp_plain, fp_go)
+
+            (ws / "Cargo.toml").write_text("[package]\nname = 'demo'\nversion = '0.1.0'\n", encoding="utf-8")
+            rust_run = build_docker_command(cfg, ["cargo", "test"])
+            self.assertTrue(any(p.startswith("PATH=") and "/usr/local/cargo/bin" in p for p in rust_run))
+
+    def test_escape_detection_exempts_standard_shebang_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp)
+            self.assertIsNone(
+                PathGuard.detect_command_workspace_escape(ws, ["sh", "-c", "printf '#!/bin/sh\\necho ok\\n' > run.sh"])
+            )
+            self.assertIsNone(
+                PathGuard.detect_command_workspace_escape(ws, ["sh", "-c", "printf '#!/usr/bin/env python3\\n' > run.py"])
+            )
+            mixed = PathGuard.detect_command_workspace_escape(
+                ws,
+                ["sh", "-c", "printf '#!/bin/sh\\necho ok\\n' > /tmp/x.sh && grep /tmp /proc/mounts"],
+            )
+            self.assertIsNotNone(mixed)
+            assert mixed is not None
+            self.assertIn("'/proc/mounts'", mixed)
+            self.assertNotIn("'/bin/sh'", mixed)
+            bad_shebang = PathGuard.detect_command_workspace_escape(ws, ["sh", "-c", "printf '#!/etc/passwd\\n'"])
+            self.assertIsNotNone(bad_shebang)
+            assert bad_shebang is not None
+            self.assertIn("'/etc/passwd'", bad_shebang)
+            direct_bin = PathGuard.detect_command_workspace_escape(ws, ["cat", "/bin/sh"])
+            self.assertIsNotNone(direct_bin)
+            assert direct_bin is not None
+            self.assertIn("'/bin/sh'", direct_bin)
+            escaped_nl = PathGuard.detect_command_workspace_escape(ws, ["sh", "-c", "ls /etc\\n"])
+            self.assertIsNotNone(escaped_nl)
+            assert escaped_nl is not None
+            self.assertIn("'/etc'", escaped_nl)
 
     def test_sandbox_env_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp, patch.dict(

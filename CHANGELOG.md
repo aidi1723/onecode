@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.9.4] - 2026-12-26
+
+### Fixed
+- **Executable Go Build `tmpfs`, Go/Rust `PATH` Injection & Mount Fingerprint (`sandbox.py`)**:
+  - Added explicit `exec` to the Go build scratch mount (`/tmp/go-build:rw,exec,nosuid,nodev,size=128m`) because Docker's `--tmpfs` defaults to `noexec`, preventing `fork/exec /tmp/go-build/...: permission denied` during `go test` while preserving the default `/tmp:rw,noexec,nosuid,size=64m` mount contract.
+  - Added `_sandbox_path()` to append `/usr/local/go/bin` for Go workspaces or `golang` images and `/usr/local/cargo/bin` for Rust workspaces or `rust` images while keeping the default `PATH` unchanged for plain workspaces.
+  - Included all `--tmpfs` mounts and resolved `PATH` in `_expected_mount_fingerprint()` so adding `go.mod` or `Cargo.toml` invalidates stale reused containers.
+- **Command Escape Token Parsing & Standard Shebang Exemption (`path_guard.py`)**:
+  - Excluded `\` and `` ` `` from `_ABSOLUTE_PATH_TOKEN` and exempted only standard shebang interpreters (`#!/bin/sh`, `#!/bin/bash`, `#!/usr/bin/env`) when immediately preceded by `#!`, avoiding false `workspace_escape_denied` reports like `'/bin/sh\necho'` while keeping real absolute path escapes blocked.
+- **Documentation (`README.md`)**:
+  - Replaced `\text{action\_penalty}` with `\text{action-penalty}` in two inline/display math expressions to fix GitHub KaTeX `'_' allowed only in math mode` rendering errors.
+- **Tests**: Updated `SandboxEnvAndLifecycleTests` and added `PathGuard` shebang/escape regression tests in `tests/test_audit_fixes.py`; bumped `tests/test_version.py` to `1.9.4`.
+
 ## [1.9.3] - 2026-12-26
 
 ### Fixed & Hardened

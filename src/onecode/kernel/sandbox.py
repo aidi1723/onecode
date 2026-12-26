@@ -55,6 +55,16 @@ def _sandbox_cpu_count_str(cpus: str) -> str:
     return str(max(1, int(parsed)))
 
 
+def _sandbox_path(config: SandboxConfig) -> str:
+    entries = ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"]
+    image_lower = config.image.lower()
+    if (config.workspace / "go.mod").is_file() or "golang" in image_lower:
+        entries.append("/usr/local/go/bin")
+    if (config.workspace / "Cargo.toml").is_file() or re.search(r"(?:^|[/:_-])rust(?:[:/_-]|$)", image_lower):
+        entries.append("/usr/local/cargo/bin")
+    return ":".join(entries)
+
+
 def _sandbox_runtime_env_pairs(config: SandboxConfig) -> list[str]:
     cpu_n = _sandbox_cpu_count_str(config.cpus)
     pairs = [
@@ -158,10 +168,10 @@ def build_docker_command(config: SandboxConfig, command: Sequence[str], name: st
         config.tmpfs,
     ])
     if (config.workspace / "go.mod").is_file():
-        docker_command.extend(["--tmpfs", "/tmp/go-build:rw,nosuid,nodev,size=128m"])
+        docker_command.extend(["--tmpfs", "/tmp/go-build:rw,exec,nosuid,nodev,size=128m"])
     docker_command.extend([
         "--env",
-        "PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+        f"PATH={_sandbox_path(config)}",
         "--env",
         "PYTHONSAFEPATH=1",
         "--env",
@@ -366,9 +376,16 @@ def _expected_mount_fingerprint(config: SandboxConfig) -> str:
         for idx in range(len(command) - 1)
         if command[idx] == "--mount"
     )
+    tmpfs_mounts = sorted(
+        f"tmpfs|{command[idx + 1]}"
+        for idx in range(len(command) - 1)
+        if command[idx] == "--tmpfs"
+    )
+    mounts.extend(tmpfs_mounts)
     mounts.append(
         f"spec|net={config.network}|mem={config.memory}|cpus={config.cpus}"
         f"|pids={config.pids_limit}|ro={config.read_only}|tmpfs={config.tmpfs}"
+        f"|path={_sandbox_path(config)}"
     )
     return hashlib.sha256("\n".join(mounts).encode("utf-8")).hexdigest()
 

@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.9.3`）
+### 自托管受控自主编码智能体内核（`v1.9.4`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.9.3)                                      |
+|                                        OneCode Kernel (v1.9.4)                                      |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -170,10 +170,10 @@ $$s = (b_5, b_4, b_3, b_2, b_1, b_0) \in \{0, 1\}^6 \cong \mathbb{Z}_{64}$$
 The finite 64-state Q6 `transition graph` satisfies discrete monotonicity $\Delta V(s) = V(\mathcal{T}(s)) - V(s) \le 0$ under the table-consistency Lyapunov score:
 
 在 64 态超立方体静态确定性迁移表上，查表函数满足离散非递增自洽约束 $\Delta V(s) \le 0$（可由 `onecode math-audit` 执行静态查表一致性校验；它检验的是 64 态映射表本身自洽，而非真实多轮运行时轨迹的收敛证明）：
-$$V(s) = \frac{|\text{popcount}(s) - 3|}{3} + \text{action\_penalty}(\mathcal{T}(s).\text{action}) + (1 - \text{bandwidth}(s))$$
+$$V(s) = \frac{|\text{popcount}(s) - 3|}{3} + \text{action-penalty}(\mathcal{T}(s).\text{action}) + (1 - \text{bandwidth}(s))$$
 where this state-code lookup consistency check combines:
 1. **Dynamic balance penalty**: $\frac{|\text{popcount}(s) - 3|}{3} \in [0.0, 1.0]$, reaching minimum $0.0$ at 3-high / 3-low balanced states (`[14, 28, 49, 56]`);
-2. **Action penalty**: $\text{action\_penalty}(\mathcal{T}(s).\text{action}) \in [0.0, 1.0]$, favoring non-disruptive transitions (`continue`/`recover` = 0.0, `accelerate` = 0.1, up to `halt` = 1.0);
+2. **Action penalty**: $\text{action-penalty}(\mathcal{T}(s).\text{action}) \in [0.0, 1.0]$, favoring non-disruptive transitions (`continue`/`recover` = 0.0, `accelerate` = 0.1, up to `halt` = 1.0);
 3. **Bandwidth penalty**: $(1 - \text{bandwidth}(s)) \in [0.0, 0.67]$, rewarding maximum tool execution throughput.
 
 Specifically, the static lookup graph contains **56 self-loop fixed points** (terminal halts or idempotent checkpoint attractors under repeated identical fault inputs) and **8 strictly energy-decreasing edges** ($\Delta V < 0$ for reversible recovery/cooldown paths); bounded runtime termination across multi-turn execution is enforced orthogonally by `--max-turns`, `turn_budget`, stagnation/repeat guards, and resource budgets rather than by $V(s)$ alone. Irreversible safety violations jump deterministically to boundary halts (e.g. `40: safety_boundary`).
