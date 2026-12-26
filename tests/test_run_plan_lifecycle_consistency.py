@@ -85,9 +85,10 @@ class RunPlanLifecycleConsistencyTests(unittest.TestCase):
         self.assertEqual(history[-1]['s'], expected['app.py'])
         initial = {asset['payload']['path']: asset['payload']['sha256'] for asset in result['initial_assets']}
         self.assertEqual(initial['app.py'], hashlib.sha256(b'VALUE = 1\n').hexdigest())
-        manifest = json.loads(Path(result['manifest_path']).read_text())
+        manifest_path = Path(result['manifest_path'])
+        manifest = json.loads(manifest_path.read_text())
         self.assertEqual(len(manifest['checkpoints']), 4)
-        first_checkpoint = json.loads(Path(manifest['checkpoints'][0]['path']).read_text())
+        first_checkpoint = json.loads((manifest_path.parent / manifest['checkpoints'][0]['path']).read_text())
         self.assertEqual(first_checkpoint['payload']['sha256'], initial['app.py'])
         followup = run_task('followup', workspace=self.workspace, run_id='followup', write_texts=['next.txt=next\n'])
         self.assertEqual(followup['status'], 'completed', followup)

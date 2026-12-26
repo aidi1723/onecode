@@ -152,7 +152,7 @@ class AppendOnlyManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             context = create_context(Path(tmp), run_id="append-test")
 
-            first = write_checkpoint(
+            write_checkpoint(
                 context=context,
                 payload={"task": "one"},
                 next_state=COMPLETE,
@@ -162,7 +162,7 @@ class AppendOnlyManifestTests(unittest.TestCase):
                 intent_type="noop",
                 decision="allowed",
             )
-            second = write_checkpoint(
+            write_checkpoint(
                 context=context,
                 payload={"task": "two"},
                 next_state=COMPLETE,
@@ -175,9 +175,9 @@ class AppendOnlyManifestTests(unittest.TestCase):
 
             manifest = json.loads(context.manifest_path.read_text(encoding="utf-8"))
             self.assertEqual(len(manifest["checkpoints"]), 2)
-            self.assertEqual(manifest["checkpoints"][0]["path"], str(first))
+            self.assertEqual(manifest["checkpoints"][0]["path"], "checkpoints/0001.json")
             self.assertEqual(manifest["checkpoints"][0]["intent_type"], "noop")
-            self.assertEqual(manifest["checkpoints"][1]["path"], str(second))
+            self.assertEqual(manifest["checkpoints"][1]["path"], "checkpoints/0002.json")
             self.assertEqual(manifest["checkpoints"][1]["intent_type"], "write_text")
 
     def test_patch_checkpoint_manifest_record_indexes_patch_hash_chain(self):

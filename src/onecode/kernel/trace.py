@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from onecode.kernel.checkpoint import ensure_private_file, run_evidence_write_lock
+from onecode.kernel.evidence_io import encode_jsonl_record, read_jsonl_lines
 from onecode.kernel.evidence_policy import CaptureMode, RiskTier, classify_event
 
 
@@ -81,7 +82,7 @@ def write_trace_event(path: Path, event: TraceEvent) -> None:
     latency_field = b'"write_latency_ms": "000000.000"'
     latency_value_offset = len(b'"write_latency_ms": ')
     started = time.perf_counter()
-    encoded = (json.dumps(event_payload, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    encoded = (encode_jsonl_record(event_payload, sort_keys=True) + "\n").encode("utf-8")
     placeholder_index = encoded.rindex(latency_field) + latency_value_offset
     with run_evidence_write_lock(path.parent):
         ensure_private_file(path)
@@ -196,7 +197,7 @@ def trace_evidence_metrics(path: Path, *, aggregate_gap_threshold_seconds: int =
         return metrics
     latencies: list[float] = []
     aggregate_windows: list[tuple[datetime, datetime]] = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_jsonl_lines(path):
         if not line.strip():
             continue
         line_bytes = len((line + "\n").encode("utf-8"))

@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any
 
-from onecode.kernel.evidence_io import ensure_private_file
+from onecode.kernel.evidence_io import encode_jsonl_record, ensure_private_file, read_jsonl_lines
 
 
 def compact_agent_history(task: str, history: list[dict[str, Any]], max_chars: int) -> list[dict[str, Any]]:
@@ -30,7 +30,7 @@ def remember_turn(workspace: Path, record: dict[str, Any], *, confirmed: bool, c
     path.parent.mkdir(parents=True, exist_ok=True)
     ensure_private_file(path)
     with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n")
+        handle.write(encode_jsonl_record(record, sort_keys=True) + "\n")
     return True
 
 
@@ -39,7 +39,7 @@ def load_agent_memory(workspace: Path) -> list[dict[str, Any]]:
     if not path.is_file():
         return []
     records = []
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_jsonl_lines(path):
         if not line.strip():
             continue
         value = json.loads(line)

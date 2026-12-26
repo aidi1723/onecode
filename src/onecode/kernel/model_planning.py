@@ -220,6 +220,36 @@ def execute_model_plan(
     *,
     _continue_run: bool = False,
 ) -> dict[str, Any]:
+    from onecode.kernel.workspace_lock import workspace_execution_lock
+
+    with workspace_execution_lock(workspace):
+        return _execute_model_plan_locked(
+            plan,
+            workspace,
+            http_timeout_seconds,
+            run_id,
+            resume_from_run_id,
+            run_metadata,
+            require_explicit_approval=require_explicit_approval,
+            approval_callback=approval_callback,
+            on_turn=on_turn,
+            _continue_run=_continue_run,
+        )
+
+
+def _execute_model_plan_locked(
+    plan: ModelPlan,
+    workspace: Path,
+    http_timeout_seconds: float,
+    run_id: str | None,
+    resume_from_run_id: str | None,
+    run_metadata: dict[str, Any],
+    require_explicit_approval: bool = True,
+    approval_callback: Callable[[ExecutionStep], bool] | None = None,
+    on_turn: Callable[[dict[str, Any]], None] | None = None,
+    *,
+    _continue_run: bool = False,
+) -> dict[str, Any]:
     governance_mode = _resolve_governance_mode(run_metadata)
     if governance_mode == "degraded" and _plan_has_existing_file_rewrite(plan, workspace):
         total_items = len(plan.assets) + len(plan.patches) + len(plan.execution_steps)

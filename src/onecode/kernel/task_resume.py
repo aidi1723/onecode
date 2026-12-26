@@ -96,7 +96,14 @@ def read_json(path: Path) -> dict[str, Any] | None:
     return data
 
 
-def checkpoint_payloads_by_path(workspace: Path, manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
+def checkpoint_payloads_by_path(
+    workspace: Path,
+    manifest: dict[str, Any],
+    *,
+    evidence_root: Path | None = None,
+) -> dict[str, dict[str, Any]]:
+    from onecode.kernel.path_guard import PathGuard, PathGuardError
+
     result: dict[str, dict[str, Any]] = {}
     checkpoints = manifest.get("checkpoints", [])
     if not isinstance(checkpoints, list):
@@ -107,7 +114,16 @@ def checkpoint_payloads_by_path(workspace: Path, manifest: dict[str, Any]) -> di
         checkpoint_path_value = record.get("path")
         if not isinstance(checkpoint_path_value, str):
             continue
-        checkpoint_path = Path(checkpoint_path_value)
+        candidate = Path(checkpoint_path_value)
+        if candidate.is_absolute():
+            checkpoint_path = candidate
+        elif evidence_root is not None:
+            try:
+                checkpoint_path = PathGuard.resolve_contained(evidence_root, checkpoint_path_value)
+            except (PathGuardError, ValueError, OSError) as exc:
+                raise ValueError("checkpoint_path_outside_evidence_root") from exc
+        else:
+            checkpoint_path = candidate
         if not checkpoint_path.exists():
             continue
         if "sha256" in record and sha256_file(checkpoint_path) != record["sha256"]:
@@ -282,7 +298,7 @@ def classify_task_resume(
     try:
         manifest = read_json(manifest_path)
         ledger = read_json(ledger_path)
-        payloads = checkpoint_payloads_by_path(workspace, manifest or {})
+        payloads = checkpoint_payloads_by_path(workspace, manifest or {}, evidence_root=source_root)
     except (json.JSONDecodeError, ValueError):
         decisions.append(make_decision("halt", "task", source_run_id, "source_evidence_corrupt"))
         return aggregate_summary(decisions)

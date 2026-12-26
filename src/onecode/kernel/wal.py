@@ -1,12 +1,11 @@
 import hashlib
 import hmac
 import json
-import os
-import secrets
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from onecode.kernel.evidence_io import encode_jsonl_record, load_or_create_mac_key, read_jsonl_lines
 from onecode.kernel.model_config import onecode_home
 
 
@@ -35,7 +34,7 @@ def read_unsafe_raw_global_wal_entries(workspace_root: Path) -> list[dict[str, A
     for wal_path in global_wal_paths(workspace_root):
         if not wal_path.exists():
             continue
-        for line in wal_path.read_text(encoding="utf-8").splitlines():
+        for line in read_jsonl_lines(wal_path):
             if not line.strip():
                 continue
             value = json.loads(line)
@@ -49,30 +48,11 @@ def read_raw_global_wal_entries(workspace_root: Path) -> list[dict[str, Any]]:
 
 
 def canonical_json_line(data: dict[str, Any]) -> str:
-    return json.dumps(data, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return encode_jsonl_record(data, sort_keys=True, separators=(",", ":"))
 
 
 def _ledger_mac_key() -> bytes:
-    directory = onecode_home()
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "approval-plan.key"
-    if path.is_file():
-        key = path.read_bytes()
-        if len(key) >= 32:
-            return key
-    key = secrets.token_bytes(32)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    try:
-        os.write(descriptor, key)
-    except OSError:
-        os.close(descriptor)
-        key = path.read_bytes()
-        if len(key) >= 32:
-            return key
-        raise
-    else:
-        os.close(descriptor)
-    return key
+    return load_or_create_mac_key(onecode_home())
 
 
 def wal_entry_hash(entry: dict[str, Any]) -> str:
@@ -107,6 +87,33 @@ def decode_balance_mutation_tuple(value: Any) -> dict[str, Any] | None:
     }
 
 
+def _check_segment_link(first: dict[str, Any], previous_segment_tail: str | None) -> None:
+    if previous_segment_tail is not None:
+        expected_prev = first.get("prev_seg")
+        if not isinstance(expected_prev, str) or expected_prev != previous_segment_tail:
+            raise ValueError("global_wal_segment_chain_mismatch")
+    elif "prev_seg" in first:
+        raise ValueError("global_wal_segment_chain_mismatch")
+
+
+def _validate_wal_entry_line(line: str, previous_hash: str | None, path: Path) -> tuple[dict[str, Any], str]:
+    try:
+        value = json.loads(line)
+    except json.JSONDecodeError as exc:
+        raise ValueError("invalid_global_wal_json") from exc
+    if not isinstance(value, dict):
+        raise ValueError("invalid_global_wal_entry")
+    decode_balance_mutation_tuple(value.get("bm"))
+    if "hash" not in value or not isinstance(value["hash"], str) or not value["hash"]:
+        raise ValueError("global_wal_chain_hash_missing")
+    if value.get("prev") != previous_hash:
+        raise ValueError("global_wal_chain_prev_mismatch")
+    expected_hash = wal_entry_hash(value)
+    if value.get("hash") != expected_hash:
+        raise ValueError("global_wal_chain_hash_mismatch")
+    return {**value, "_wal_path": str(path.resolve())}, expected_hash
+
+
 def read_validated_global_wal_entries(workspace_root: Path) -> list[dict[str, Any]]:
     entries: list[dict[str, Any]] = []
     previous_segment_tail: str | None = None
@@ -114,11 +121,7 @@ def read_validated_global_wal_entries(workspace_root: Path) -> list[dict[str, An
         segment = read_validated_global_wal_segment(wal_path)
         if not segment:
             continue
-        first = segment[0]
-        if "prev_seg" in first:
-            expected_prev = first.get("prev_seg")
-            if not isinstance(expected_prev, str) or expected_prev != previous_segment_tail:
-                raise ValueError("global_wal_segment_chain_mismatch")
+        _check_segment_link(segment[0], previous_segment_tail)
         previous_segment_tail = segment[-1]["hash"]
         entries.extend(segment)
     return entries
@@ -129,26 +132,84 @@ def read_validated_global_wal_segment(path: Path) -> list[dict[str, Any]]:
         return []
     entries: list[dict[str, Any]] = []
     previous_hash: str | None = None
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_jsonl_lines(path):
         if not line.strip():
             continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise ValueError("invalid_global_wal_json") from exc
-        if not isinstance(value, dict):
-            raise ValueError("invalid_global_wal_entry")
-        decode_balance_mutation_tuple(value.get("bm"))
-        if "hash" not in value or not isinstance(value["hash"], str) or not value["hash"]:
-            raise ValueError("global_wal_chain_hash_missing")
-        if value.get("prev") != previous_hash:
-            raise ValueError("global_wal_chain_prev_mismatch")
-        expected_hash = wal_entry_hash(value)
-        if value.get("hash") != expected_hash:
-            raise ValueError("global_wal_chain_hash_mismatch")
-        previous_hash = expected_hash
-        entries.append({**value, "_wal_path": str(path.resolve())})
+        entry, previous_hash = _validate_wal_entry_line(line, previous_hash, path)
+        entries.append(entry)
     return entries
+
+
+def inspect_global_wal_tail_corruption(workspace_root: Path) -> dict[str, Any] | None:
+    """Return details if ONLY the active WAL's final non-empty line is truncated/corrupt.
+
+    Returns None when the WAL is clean, when a rotated segment is corrupt, or
+    when any non-final line fails validation (tampering is never auto-truncated).
+    """
+    wal_paths = global_wal_paths(workspace_root)
+    if not wal_paths:
+        return None
+    previous_segment_tail: str | None = None
+    for rotated in wal_paths[:-1]:
+        try:
+            segment = read_validated_global_wal_segment(rotated)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return None
+        if not segment:
+            continue
+        try:
+            _check_segment_link(segment[0], previous_segment_tail)
+        except ValueError:
+            return None
+        previous_segment_tail = segment[-1]["hash"]
+
+    active_path = wal_paths[-1]
+    if not active_path.is_file():
+        return None
+    raw = active_path.read_bytes()
+    if not raw:
+        return None
+    segments: list[tuple[int, int, bytes]] = []
+    offset = 0
+    while offset < len(raw):
+        nl = raw.find(b"\n", offset)
+        if nl == -1:
+            segments.append((offset, len(raw), raw[offset:]))
+            break
+        segments.append((offset, nl + 1, raw[offset:nl]))
+        offset = nl + 1
+    non_empty = [idx for idx, (_, _, body) in enumerate(segments) if body.strip()]
+    if not non_empty:
+        return None
+    last_idx = non_empty[-1]
+    valid_count = 0
+    valid_prefix_bytes = 0
+    previous_hash: str | None = None
+    for idx in non_empty:
+        start, end, body = segments[idx]
+        try:
+            line = body.rstrip(b"\r").decode("utf-8")
+            entry, expected_hash = _validate_wal_entry_line(line, previous_hash, active_path)
+            if valid_count == 0:
+                _check_segment_link(entry, previous_segment_tail)
+        except (UnicodeDecodeError, ValueError):
+            if idx != last_idx:
+                return None
+            return {
+                "wal_path": active_path,
+                "valid_entry_count": valid_count,
+                "valid_prefix_bytes": start,
+                "last_valid_hash": previous_hash,
+                "corrupt_tail_bytes": len(raw) - start,
+                "corrupt_tail_sha256": hashlib.sha256(raw[start:]).hexdigest(),
+                "corrupt_tail_raw": raw[start:],
+                "truncated_without_newline": not raw.endswith(b"\n"),
+            }
+        valid_count += 1
+        valid_prefix_bytes = end
+        previous_hash = expected_hash
+    del valid_prefix_bytes
+    return None
 
 
 def global_wal_evidence_metrics(workspace_root: Path) -> dict[str, Any]:
@@ -164,7 +225,7 @@ def global_wal_evidence_metrics(workspace_root: Path) -> dict[str, Any]:
         if not wal_path.exists():
             continue
         read_validated_global_wal_segment(wal_path)
-        for line in wal_path.read_text(encoding="utf-8").splitlines():
+        for line in read_jsonl_lines(wal_path):
             if not line.strip():
                 continue
             line_bytes = len((line + "\n").encode("utf-8"))
@@ -221,7 +282,7 @@ def global_wal_metrics_summary(workspace_root: Path, *, window_seconds: int = 60
         if not wal_path.exists():
             continue
         read_validated_global_wal_segment(wal_path)
-        for line in wal_path.read_text(encoding="utf-8").splitlines():
+        for line in read_jsonl_lines(wal_path):
             if not line.strip():
                 continue
             line_bytes = len((line + "\n").encode("utf-8"))

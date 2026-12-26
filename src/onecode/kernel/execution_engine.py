@@ -37,6 +37,8 @@ from onecode.kernel.checkpoint import write_ledger
 from onecode.kernel.context import create_context
 from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.execution_resume import ExecutionJournal, ExecutionResumeError, execution_lease
+from onecode.kernel.run_id import RunIdConflict, reserve_run_id
+from onecode.kernel.workspace_lock import mark_plan_owned_workspace_lock, workspace_execution_lock
 from onecode.kernel.outcome_policy import transition_for_code
 
 
@@ -633,37 +635,36 @@ def execute_plan(
     *,
     _continue_run: bool = False,
 ) -> ExecutionTrace:
-    from onecode.kernel.run_id import RunIdConflict, reserve_run_id
-
     run_id = run_id or uuid4().hex
-    if not _continue_run:
+    with workspace_execution_lock(workspace):
+        if not _continue_run:
+            try:
+                reserve_run_id(workspace, run_id)
+            except RunIdConflict:
+                if not (workspace / '.onecode' / 'runs' / run_id / 'execution-operations.json').is_file():
+                    return ExecutionTrace(plan.task, False, [], [], reason='run_id_already_used', run_id=run_id)
         try:
-            reserve_run_id(workspace, run_id)
-        except RunIdConflict:
-            if not (workspace / '.onecode' / 'runs' / run_id / 'execution-operations.json').is_file():
-                return ExecutionTrace(plan.task, False, [], [], reason='run_id_already_used', run_id=run_id)
-    try:
-        with ExitStack() as leases:
-            if resume_from_run_id is not None:
-                leases.enter_context(execution_lease(workspace, resume_from_run_id, create=False))
-            if run_id is not None:
-                leases.enter_context(execution_lease(workspace, run_id))
-            journal = ExecutionJournal(workspace, run_id, plan, resume_from_run_id) if run_id is not None else None
-            if resume_from_run_id is not None and journal is None:
-                raise ExecutionResumeError('source_evidence_corrupt', 'resumption requires a destination run ID')
-            trace = _execute_plan(
-                plan, workspace, run_id, resume_from_run_id, tool_registry, guardrails,
-                approval_callback, require_explicit_approval, on_turn, journal,
-            )
-            if journal is not None:
-                journal.finalize()
-            return replace(trace, run_id=run_id)
-    except ExecutionResumeError as exc:
-        if exc.reason in {'source_run_active', 'unsafe_evidence_path', 'run_id_already_used'} or resume_from_run_id == run_id:
-            return ExecutionTrace(plan.task, False, [], [], reason=exc.reason, run_id=run_id)
-        failed = [StepResult(step.id, 'failed' if index == 0 else 'skipped', reason=exc.reason)
-                  for index, step in enumerate(plan.steps)]
-        return _build_execution_trace(plan, workspace, run_id, resume_from_run_id, failed, [])
+            with ExitStack() as leases:
+                if resume_from_run_id is not None:
+                    leases.enter_context(execution_lease(workspace, resume_from_run_id, create=False))
+                if run_id is not None:
+                    leases.enter_context(execution_lease(workspace, run_id))
+                journal = ExecutionJournal(workspace, run_id, plan, resume_from_run_id) if run_id is not None else None
+                if resume_from_run_id is not None and journal is None:
+                    raise ExecutionResumeError('source_evidence_corrupt', 'resumption requires a destination run ID')
+                trace = _execute_plan(
+                    plan, workspace, run_id, resume_from_run_id, tool_registry, guardrails,
+                    approval_callback, require_explicit_approval, on_turn, journal,
+                )
+                if journal is not None:
+                    journal.finalize()
+                return replace(trace, run_id=run_id)
+        except ExecutionResumeError as exc:
+            if exc.reason in {'source_run_active', 'unsafe_evidence_path', 'run_id_already_used'} or resume_from_run_id == run_id:
+                return ExecutionTrace(plan.task, False, [], [], reason=exc.reason, run_id=run_id)
+            failed = [StepResult(step.id, 'failed' if index == 0 else 'skipped', reason=exc.reason)
+                      for index, step in enumerate(plan.steps)]
+            return _build_execution_trace(plan, workspace, run_id, resume_from_run_id, failed, [])
 
 
 def _execute_plan(
@@ -722,12 +723,10 @@ def _execute_plan(
         if not approved_layer:
             continue
 
-        layer_results: dict[str, tuple[StepResult, list[dict]]] = {}
-        with ThreadPoolExecutor(max_workers=len(approved_layer)) as executor:
-            futures = {
-                executor.submit(
-                    execute_step,
-                    step,
+        def _run_step_under_plan_lock(target_step: ExecutionStep) -> tuple[StepResult, list[dict]]:
+            with mark_plan_owned_workspace_lock(workspace):
+                return execute_step(
+                    target_step,
                     plan,
                     workspace,
                     run_id,
@@ -735,7 +734,12 @@ def _execute_plan(
                     registry,
                     deadline,
                     journal,
-                ): step
+                )
+
+        layer_results: dict[str, tuple[StepResult, list[dict]]] = {}
+        with ThreadPoolExecutor(max_workers=len(approved_layer)) as executor:
+            futures = {
+                executor.submit(_run_step_under_plan_lock, step): step
                 for step in approved_layer
             }
             for future in as_completed(futures):

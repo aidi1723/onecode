@@ -4,15 +4,14 @@ from dataclasses import dataclass
 import hashlib
 import hmac
 import json
-import os
 from pathlib import Path
 import re
 import secrets
 import shlex
-from tempfile import NamedTemporaryFile
 import time
 from typing import Any
 
+from onecode.kernel.evidence_io import atomic_write_bytes, load_or_create_mac_key
 from onecode.kernel.execution_tools import default_tool_registry
 from onecode.kernel.model_config import onecode_home
 from onecode.kernel.model_provider import ModelPlan, validate_model_plan, workspace_python_modules
@@ -388,21 +387,7 @@ def _validated_model_metadata(value: Any) -> dict[str, Any]:
 
 
 def _plan_mac_key() -> bytes:
-    directory = onecode_home()
-    directory.mkdir(parents=True, exist_ok=True)
-    path = directory / "approval-plan.key"
-    if path.is_file():
-        key = path.read_bytes()
-        if len(key) >= 32:
-            return key
-    key = secrets.token_bytes(32)
-    descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    try:
-        os.write(descriptor, key)
-        os.fchmod(descriptor, 0o600)
-    finally:
-        os.close(descriptor)
-    return key
+    return load_or_create_mac_key(onecode_home())
 
 
 def _payload_sha256(payload: dict[str, Any]) -> str:
@@ -411,11 +396,7 @@ def _payload_sha256(payload: dict[str, Any]) -> str:
 
 
 def _atomic_write(path: Path, content: bytes) -> None:
-    with NamedTemporaryFile("wb", dir=path.parent, prefix=f".{path.name}.", delete=False) as handle:
-        temp = handle.name
-        handle.write(content)
-        handle.flush()
-    os.replace(temp, path)
+    atomic_write_bytes(path, content, prefix=f".{path.name}.")
 
 
 def _bounded_result_summary(result: dict[str, Any]) -> dict[str, Any]:

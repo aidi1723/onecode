@@ -83,6 +83,30 @@ def _patch_block_digest(payload: dict, name: str) -> str | None:
     return recorded if isinstance(recorded, str) else None
 
 
+def _hash_ready_asset(
+    asset_path: Path,
+    relative_path: str,
+    intent_type: str,
+) -> tuple[str | None, dict | None]:
+    if not asset_path.exists():
+        return None, audit_event(
+            path=relative_path,
+            status="ignored",
+            reason="missing_file",
+            status_code=classify_resume_audit("ignored", "missing_file"),
+        )
+    try:
+        return sha256_file(asset_path), None
+    except OSError:
+        return None, audit_event(
+            path=relative_path,
+            status="ignored",
+            reason="asset_unreadable",
+            status_code=classify_resume_audit("ignored", "asset_unreadable"),
+            intent_type=intent_type,
+        )
+
+
 def checkpoint_to_ready_asset(
     workspace_root: Path,
     source_run_id: str,
@@ -115,14 +139,9 @@ def checkpoint_to_ready_asset(
         )
 
     asset_path = workspace_root.resolve() / relative_path
-    if not asset_path.exists():
-        return None, audit_event(
-            path=relative_path,
-            status="ignored",
-            reason="missing_file",
-            status_code=classify_resume_audit("ignored", "missing_file"),
-        )
-    current_sha256 = sha256_file(asset_path)
+    current_sha256, hash_event = _hash_ready_asset(asset_path, relative_path, intent_type)
+    if current_sha256 is None:
+        return None, hash_event
     if intent_type == "patch_text":
         search_digest = _patch_block_digest(payload, "search_block")
         replace_digest = _patch_block_digest(payload, "replace_block")

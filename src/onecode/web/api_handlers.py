@@ -692,84 +692,87 @@ def handle_onecode_plan_approval(
         }
         finalize_approval_plan(stored, "rejected", result)
         return result, 200
-    before = authoritative_preset_test_hashes(workspace)
-    try:
-        _reject_existing_preset_test_stage(workspace, body, before)
-    except (ValueError, PathGuardError) as exc:
-        finalize_approval_plan(stored, "rejected", {"status": "halted", "reason": "sovereignty_breach", "assets": []})
-        return error_payload("invalid_stage", str(exc)), 400
-    ledger_mismatch = _bound("ledger_matches_workspace")(workspace)
-    if ledger_mismatch is not None:
-        halt_result = {"status": "halted", "reason": ledger_mismatch, "assets": []}
-        finalize_approval_plan(stored, "rejected", halt_result)
-        return halt_result, 400
-    # Staging writes bytes into the workspace, so it must happen only after the
-    # plan and ledger both validate. Otherwise a rejected plan still mutates it.
-    try:
-        _stage_approved_host_bytes(workspace, body)
-    except (ValueError, PathGuardError) as exc:
-        finalize_approval_plan(stored, "rejected", {"status": "halted", "reason": "sovereignty_breach", "assets": []})
-        return error_payload("invalid_stage", str(exc)), 400
-    user_task = stored.model_metadata.get("user_task")
-    user_task = user_task if isinstance(user_task, str) else ""
-    written_before = set(required_python_files(user_task)) - set(missing_required_files(user_task, workspace)) if user_task else set()
-    result = _bound("execute_model_plan")(
-        stored.plan,
-        workspace=workspace,
-        http_timeout_seconds=timeout,
-        run_id=None,
-        resume_from_run_id=None,
-        run_metadata={**stored.model_metadata, "approved_plan_id": plan_id},
-        approval_callback=lambda _step: True,
-        on_turn=on_turn,
-    )
-    if user_task:
-        _generate_missing_artifacts(
-            user_task,
-            workspace,
-            _modified_paths_from_result(result)
-            or [a.path for a in stored.plan.assets] + [p.path for p in stored.plan.patches],
+    from onecode.kernel.workspace_lock import workspace_execution_lock
+
+    with workspace_execution_lock(workspace):
+        before = authoritative_preset_test_hashes(workspace)
+        try:
+            _reject_existing_preset_test_stage(workspace, body, before)
+        except (ValueError, PathGuardError) as exc:
+            finalize_approval_plan(stored, "rejected", {"status": "halted", "reason": "sovereignty_breach", "assets": []})
+            return error_payload("invalid_stage", str(exc)), 400
+        ledger_mismatch = _bound("ledger_matches_workspace")(workspace)
+        if ledger_mismatch is not None:
+            halt_result = {"status": "halted", "reason": ledger_mismatch, "assets": []}
+            finalize_approval_plan(stored, "rejected", halt_result)
+            return halt_result, 400
+        # Staging writes bytes into the workspace, so it must happen only after the
+        # plan and ledger both validate. Otherwise a rejected plan still mutates it.
+        try:
+            _stage_approved_host_bytes(workspace, body)
+        except (ValueError, PathGuardError) as exc:
+            finalize_approval_plan(stored, "rejected", {"status": "halted", "reason": "sovereignty_breach", "assets": []})
+            return error_payload("invalid_stage", str(exc)), 400
+        user_task = stored.model_metadata.get("user_task")
+        user_task = user_task if isinstance(user_task, str) else ""
+        written_before = set(required_python_files(user_task)) - set(missing_required_files(user_task, workspace)) if user_task else set()
+        result = _bound("execute_model_plan")(
+            stored.plan,
+            workspace=workspace,
+            http_timeout_seconds=timeout,
+            run_id=None,
+            resume_from_run_id=None,
+            run_metadata={**stored.model_metadata, "approved_plan_id": plan_id},
+            approval_callback=lambda _step: True,
+            on_turn=on_turn,
         )
-    if user_task and missing_required_files(user_task, workspace):
-        try:
-            continued = continue_named_files(user_task, workspace, written_before)
-        except (MissingModelApiKey, ModelProviderError, TimeoutError):
-            continued = None
-        if continued is not None:
-            finalize_approval_plan(stored, "approved", result)
-            return _bound("attach_shell_projection")(continued), 200
-    result = verify_shell_write(result, workspace, before)
-    patch_only = bool(stored.plan.patches) and not stored.plan.assets and not stored.plan.execution_steps
-    if _opens_complete_rewrite(result, patch_only) and not _rewrite_already_offered(user_task):
-        rewrite = _offer_complete_rewrite(workspace, user_task or stored.plan.task, result)
-        finalize_approval_plan(stored, "approved", result)
-        return _bound("attach_shell_projection")(rewrite), 200
-    if result.get("reason") == "verifier_failed" and not patch_only:
-        failed = {**result, "workspace_files": _src_files_for_repair(workspace)}
-        stored_config = _bound("read_model_config")(include_secret=True)
-        effective_model = resolve_effective_model_config(os.environ, stored_config)
-        try:
-            repair = _bound("run_model_task")(
-                repair_prompt(stored.plan.task, failed, workspace=workspace),
-                workspace=workspace,
-                model=effective_model.model,
-                api_key=effective_model.api_key,
-                provider_kind=effective_model.provider,
-                endpoint=effective_model.endpoint,
-                http_timeout_seconds=timeout,
-                require_explicit_approval=True,
-                max_repair_attempts=0,
-                sandbox_config=SandboxConfig(workspace=workspace),
+        if user_task:
+            _generate_missing_artifacts(
+                user_task,
+                workspace,
+                _modified_paths_from_result(result)
+                or [a.path for a in stored.plan.assets] + [p.path for p in stored.plan.patches],
             )
-        except (MissingModelApiKey, ModelProviderError, TimeoutError):
-            repair = result
-        tail = _verifier_tail(result)
-        if isinstance(repair, dict) and tail:
-            repair = {**repair, "verifier_tail": tail}
+        if user_task and missing_required_files(user_task, workspace):
+            try:
+                continued = continue_named_files(user_task, workspace, written_before)
+            except (MissingModelApiKey, ModelProviderError, TimeoutError):
+                continued = None
+            if continued is not None:
+                finalize_approval_plan(stored, "approved", result)
+                return _bound("attach_shell_projection")(continued), 200
+        result = verify_shell_write(result, workspace, before)
+        patch_only = bool(stored.plan.patches) and not stored.plan.assets and not stored.plan.execution_steps
+        if _opens_complete_rewrite(result, patch_only) and not _rewrite_already_offered(user_task):
+            rewrite = _offer_complete_rewrite(workspace, user_task or stored.plan.task, result)
+            finalize_approval_plan(stored, "approved", result)
+            return _bound("attach_shell_projection")(rewrite), 200
+        if result.get("reason") == "verifier_failed" and not patch_only:
+            failed = {**result, "workspace_files": _src_files_for_repair(workspace)}
+            stored_config = _bound("read_model_config")(include_secret=True)
+            effective_model = resolve_effective_model_config(os.environ, stored_config)
+            try:
+                repair = _bound("run_model_task")(
+                    repair_prompt(stored.plan.task, failed, workspace=workspace),
+                    workspace=workspace,
+                    model=effective_model.model,
+                    api_key=effective_model.api_key,
+                    provider_kind=effective_model.provider,
+                    endpoint=effective_model.endpoint,
+                    http_timeout_seconds=timeout,
+                    require_explicit_approval=True,
+                    max_repair_attempts=0,
+                    sandbox_config=SandboxConfig(workspace=workspace),
+                )
+            except (MissingModelApiKey, ModelProviderError, TimeoutError):
+                repair = result
+            tail = _verifier_tail(result)
+            if isinstance(repair, dict) and tail:
+                repair = {**repair, "verifier_tail": tail}
+            finalize_approval_plan(stored, "approved", result)
+            return _bound("attach_shell_projection")(repair), 200
         finalize_approval_plan(stored, "approved", result)
-        return _bound("attach_shell_projection")(repair), 200
-    finalize_approval_plan(stored, "approved", result)
-    return _bound("attach_shell_projection")(result), 200
+        return _bound("attach_shell_projection")(result), 200
 
 
 def run_light_task(task: str, *, workspace: Path, run_id: str | None = None, resume_from_run_id: str | None = None) -> dict[str, Any]:

@@ -642,64 +642,67 @@ def run_task(
     if evidence_durability not in {"strict", "relaxed"}:
         raise ValueError("evidence_durability must be 'strict' or 'relaxed'")
     defer_completed_evidence = completed_evidence_mode == "wal" and write_texts is None and plan_actions is None
-    try:
-        context = create_context(
-            workspace_root=workspace,
-            http_timeout_seconds=http_timeout_seconds,
-            run_id=run_id,
-            resume_from_run_id=resume_from_run_id,
-            create_evidence_dirs=not defer_completed_evidence,
-            new_run=not _continue_run,
-        )
-    except ResumeEvidenceError as exc:
-        context = create_context(
-            workspace_root=workspace,
-            http_timeout_seconds=http_timeout_seconds,
-            run_id=run_id,
-            resume_from_run_id=resume_from_run_id,
-            load_resume=False,
-        )
-        result = halted_result(
-            context,
-            reason="source_evidence_corrupt",
-            payload={
-                **error_payload(exc),
-                "source_run_id": exc.source_run_id,
-                "corrupt_path": exc.corrupt_path,
-                "corrupt_reason": exc.corrupt_reason,
-            },
-            write_checkpoint_evidence=True,
-        )
+    from onecode.kernel.workspace_lock import workspace_execution_lock
+
+    with workspace_execution_lock(workspace):
+        try:
+            context = create_context(
+                workspace_root=workspace,
+                http_timeout_seconds=http_timeout_seconds,
+                run_id=run_id,
+                resume_from_run_id=resume_from_run_id,
+                create_evidence_dirs=not defer_completed_evidence,
+                new_run=not _continue_run,
+            )
+        except ResumeEvidenceError as exc:
+            context = create_context(
+                workspace_root=workspace,
+                http_timeout_seconds=http_timeout_seconds,
+                run_id=run_id,
+                resume_from_run_id=resume_from_run_id,
+                load_resume=False,
+            )
+            result = halted_result(
+                context,
+                reason="source_evidence_corrupt",
+                payload={
+                    **error_payload(exc),
+                    "source_run_id": exc.source_run_id,
+                    "corrupt_path": exc.corrupt_path,
+                    "corrupt_reason": exc.corrupt_reason,
+                },
+                write_checkpoint_evidence=True,
+            )
+            return public_state_record(result)
+        try:
+            result = _run_task_with_context(
+                task=task,
+                context=context,
+                http_timeout_seconds=http_timeout_seconds,
+                simulated_action_seconds=simulated_action_seconds,
+                write_path=write_path,
+                write_content=write_content,
+                intent_type=intent_type,
+                command=command,
+                write_texts=write_texts,
+                run_metadata=run_metadata,
+                patch_path=patch_path,
+                search_block=search_block,
+                replace_block=replace_block,
+                plan_actions=plan_actions,
+                max_task_chars=max_task_chars,
+                max_write_bytes=max_write_bytes,
+                max_actions=max_actions,
+                max_trace_bytes=max_trace_bytes,
+                max_run_seconds=max_run_seconds,
+                completed_evidence_mode=completed_evidence_mode,
+                evidence_durability=evidence_durability,
+            )
+        except ValueError:
+            raise
+        except Exception as exc:
+            result = halted_result(context, reason="run_exception", payload=error_payload(exc), trace_id=context.run_id)
         return public_state_record(result)
-    try:
-        result = _run_task_with_context(
-            task=task,
-            context=context,
-            http_timeout_seconds=http_timeout_seconds,
-            simulated_action_seconds=simulated_action_seconds,
-            write_path=write_path,
-            write_content=write_content,
-            intent_type=intent_type,
-            command=command,
-            write_texts=write_texts,
-            run_metadata=run_metadata,
-            patch_path=patch_path,
-            search_block=search_block,
-            replace_block=replace_block,
-            plan_actions=plan_actions,
-            max_task_chars=max_task_chars,
-            max_write_bytes=max_write_bytes,
-            max_actions=max_actions,
-            max_trace_bytes=max_trace_bytes,
-            max_run_seconds=max_run_seconds,
-            completed_evidence_mode=completed_evidence_mode,
-            evidence_durability=evidence_durability,
-        )
-    except ValueError:
-        raise
-    except Exception as exc:
-        result = halted_result(context, reason="run_exception", payload=error_payload(exc), trace_id=context.run_id)
-    return public_state_record(result)
 
 
 class _DeferredEvidence:
@@ -938,7 +941,8 @@ def _observe_intents(
         checkpoint_payload = gate_result["payload"]
         entry_payload = checkpoint_payload
         if intent.action_type == ActionType.WRITE_TEXT and "sha256" in checkpoint_payload:
-            entry_payload = {**checkpoint_payload, "path": intent.payload["path"]}
+            checkpoint_payload = {**checkpoint_payload, "path": intent.payload["path"]}
+            entry_payload = checkpoint_payload
         if intent.action_type == ActionType.PATCH_TEXT and "sha256" in checkpoint_payload:
             checkpoint_payload = {
                 **checkpoint_payload,

@@ -324,10 +324,11 @@ def _case_sha256_ledger_tamper_detection() -> tuple[bool, str, str]:
         )
         chain_file = ws_full / ".onecode" / "runs" / "sec-14-chain" / "evidence-chain.jsonl"
         clean_chain = validate_evidence_chain(chain_file)
-        chain_file.write_text(
-            chain_file.read_text(encoding="utf-8").replace("sec-14-chain", "sec-XX-chain"),
-            encoding="utf-8",
-        )
+        original_chain = chain_file.read_text(encoding="utf-8")
+        tampered_chain = original_chain.replace('"artifact_type": "ledger"', '"artifact_type": "tamper"', 1)
+        if tampered_chain == original_chain:
+            tampered_chain = original_chain.replace('"sequence": 1', '"sequence": 2', 1)
+        chain_file.write_text(tampered_chain, encoding="utf-8")
         _, chain_tamper = validate_evidence_chain(chain_file)
 
     ok = (

@@ -7,13 +7,15 @@ from typing import Any
 from onecode.kernel.path_identity import strip_relative_prefix
 from onecode.kernel.evidence_io import (
     append_json_line,
+    atomic_write_bytes,
     atomic_write_json,
     canonical_json_line,
     ensure_private_file,  # noqa: F401
     file_lock,
+    read_jsonl_lines,
     run_evidence_lock,  # noqa: F401
     run_evidence_write_lock,
-    sha256_file,
+    sha256_file,  # noqa: F401
     sha256_text,
     utc_now_iso,
 )
@@ -36,10 +38,13 @@ def last_global_wal_hash(path: Path) -> str | None:
     if not path.exists():
         return None
     last_hash = None
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_jsonl_lines(path):
         if not line.strip():
             continue
-        value = json.loads(line)
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise ValueError("invalid_global_wal_json") from exc
         if isinstance(value, dict) and isinstance(value.get("hash"), str):
             last_hash = value["hash"]
     return last_hash
@@ -437,7 +442,7 @@ def read_last_evidence_chain_record(path: Path) -> dict[str, Any] | None:
     if not path.exists():
         return None
     last_line = ""
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in read_jsonl_lines(path):
         if line.strip():
             last_line = line
     if not last_line:
@@ -461,10 +466,14 @@ def append_evidence_chain_record(
     previous_hash = previous_record.get("chain_hash") if previous_record else "0" * 64
     previous_sequence = previous_record.get("sequence") if previous_record else 0
     sequence = previous_sequence + 1 if isinstance(previous_sequence, int) else 1
+    try:
+        stored_artifact_path = artifact_path.resolve().relative_to(evidence_root.resolve()).as_posix()
+    except ValueError:
+        stored_artifact_path = str(artifact_path)
     record = {
         "sequence": sequence,
         "artifact_type": artifact_type,
-        "artifact_path": str(artifact_path),
+        "artifact_path": stored_artifact_path,
         "artifact_sha256": artifact_sha256,
         "previous_chain_hash": previous_hash,
         "created_at": utc_now_iso(),
@@ -688,7 +697,12 @@ def write_checkpoint(
             raw_checkpoints = existing_manifest.get("checkpoints", [])
             if isinstance(raw_checkpoints, list):
                 existing_checkpoints = [
-                    {**c, "telemetry": compact_checkpoint_telemetry(c.get("telemetry"))} if isinstance(c, dict) and "telemetry" in c else c
+                    {
+                        **{k: v for k, v in c.items() if k not in {"ready_assets", "resume_audit_events"}},
+                        **({"telemetry": compact_checkpoint_telemetry(c.get("telemetry"))} if "telemetry" in c else {}),
+                    }
+                    if isinstance(c, dict)
+                    else c
                     for c in raw_checkpoints
                 ]
         evidence_domain_projection = validate_domain_projection(
@@ -739,11 +753,15 @@ def write_checkpoint(
         }
         if evidence_skill_selection is not None:
             checkpoint["skill_selection"] = evidence_skill_selection
-        atomic_write_json(checkpoint_path, public_state_record(checkpoint))
-
-        checkpoint_hash = sha256_file(checkpoint_path)
+        checkpoint_doc = public_state_record(checkpoint)
+        encoded_checkpoint = (json.dumps(checkpoint_doc, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        checkpoint_hash = sha256_text(encoded_checkpoint.decode("utf-8"))
+        try:
+            checkpoint_rel_path = checkpoint_path.resolve().relative_to(context.evidence_root.resolve()).as_posix()
+        except ValueError:
+            checkpoint_rel_path = str(checkpoint_path)
         checkpoint_record = {
-            "path": str(checkpoint_path),
+            "path": checkpoint_rel_path,
             "rule_schema": evidence_rule_schema,
             "sha256": checkpoint_hash,
             "turn_index": turn_number,
@@ -762,8 +780,6 @@ def write_checkpoint(
             "run_control": run_control,
             "balance_mutation_summary": balance_mutation_summary,
             "resumed_from": resumed_from,
-            "ready_assets": ready_assets,
-            "resume_audit_events": resume_audit_events,
         }
         if evidence_skill_selection is not None:
             checkpoint_record["skill_selection"] = evidence_skill_selection
@@ -803,6 +819,7 @@ def write_checkpoint(
         manifest_metrics = manifest_size_metrics(manifest)
         validate_manifest_metrics(manifest_metrics)
         manifest["manifest_metrics"] = manifest_metrics
+        atomic_write_bytes(checkpoint_path, encoded_checkpoint)
         atomic_write_json(context.manifest_path, manifest)
         force_sync = (
             (isinstance(run_control, dict) and run_control.get("force_wal_checkpoint_sync"))
@@ -829,12 +846,20 @@ def write_ledger(context: OneCodeContext, result: dict[str, Any]) -> Path:
         registry_ref = ensure_profile_registry_entry(context.workspace_root, profile if isinstance(profile, dict) else None)
     evidence_result = compact_completed_ledger_result(evidence_result, registry_ref=registry_ref)
     ledger_record = public_state_record(evidence_result)
+    ev_root = context.evidence_root.resolve()
+    for path_key in ("trace_path", "manifest_path", "ledger_path"):
+        raw_path = ledger_record.get(path_key)
+        if isinstance(raw_path, str) and raw_path:
+            try:
+                ledger_record[path_key] = Path(raw_path).resolve().relative_to(ev_root).as_posix()
+            except ValueError:
+                pass
     with run_evidence_write_lock(context.evidence_root):
         atomic_write_json(ledger_path, ledger_record)
         ledger_line = append_json_line(ledger_history_path, ledger_record)
         line_count = sum(
             1
-            for line in ledger_history_path.read_text(encoding="utf-8").splitlines()
+            for line in read_jsonl_lines(ledger_history_path)
             if line.strip()
         )
         append_evidence_chain_record(

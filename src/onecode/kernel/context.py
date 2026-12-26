@@ -47,16 +47,23 @@ def create_context(
         field_name="resume_from_run_id",
     )
     if new_run:
-        reserve_run_id(resolved_workspace, selected_run_id)
-    evidence_root = resolved_workspace / ".onecode" / "runs" / selected_run_id
-    checkpoints_root = evidence_root / "checkpoints"
-    if create_evidence_dirs:
-        checkpoints_root.mkdir(parents=True, exist_ok=True)
+        from onecode.kernel.run_id import RunIdConflict
+
+        if (resolved_workspace / ".onecode" / "runs" / selected_run_id).exists() or (
+            resolved_workspace / ".onecode" / "run-ids" / selected_run_id
+        ).exists():
+            raise RunIdConflict()
     resume_state: ResumeState | None = None
     if selected_resume_from_run_id and load_resume:
         from onecode.kernel.resumption import load_resume_state
 
         resume_state = load_resume_state(resolved_workspace, selected_resume_from_run_id)
+    if new_run:
+        reserve_run_id(resolved_workspace, selected_run_id)
+    evidence_root = resolved_workspace / ".onecode" / "runs" / selected_run_id
+    checkpoints_root = evidence_root / "checkpoints"
+    if create_evidence_dirs:
+        checkpoints_root.mkdir(parents=True, exist_ok=True)
 
     return OneCodeContext(
         run_id=selected_run_id,

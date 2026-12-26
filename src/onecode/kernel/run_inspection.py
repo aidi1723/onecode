@@ -627,11 +627,22 @@ def read_global_wal_segment(path: Path) -> tuple[list[dict] | None, str | None]:
 
 
 def read_global_wal_entries(workspace: Path) -> tuple[list[dict] | None, str | None, str | None]:
-    entries = []
+    entries: list[dict] = []
+    previous_segment_tail: str | None = None
     for wal_path in global_wal_paths(workspace):
         segment_entries, corrupt_reason = read_global_wal_segment(wal_path)
         if corrupt_reason is not None or segment_entries is None:
             return None, str(wal_path), corrupt_reason
+        if not segment_entries:
+            continue
+        first = segment_entries[0]
+        if previous_segment_tail is not None:
+            expected_prev = first.get("prev_seg")
+            if not isinstance(expected_prev, str) or expected_prev != previous_segment_tail:
+                return None, str(wal_path), "global_wal_segment_chain_mismatch"
+        elif "prev_seg" in first:
+            return None, str(wal_path), "global_wal_segment_chain_mismatch"
+        previous_segment_tail = segment_entries[-1]["hash"]
         entries.extend(segment_entries)
     return entries, None, None
 

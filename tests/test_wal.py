@@ -107,7 +107,7 @@ class GlobalWalTests(unittest.TestCase):
             backup_path = onecode_root / "global-ledger.backup.jsonl"
             archive_entry = {"v": 1, "rid": "old-run", "st": "completed", "prev": None}
             archive_entry["hash"] = wal_entry_hash(archive_entry)
-            active_entry = {"v": 1, "rid": "new-run", "st": "completed", "prev": None}
+            active_entry = {"v": 1, "rid": "new-run", "st": "completed", "prev": None, "prev_seg": archive_entry["hash"]}
             active_entry["hash"] = wal_entry_hash(active_entry)
             archive_path.write_text(json.dumps(archive_entry, sort_keys=True) + "\n", encoding="utf-8")
             active_path.write_text(json.dumps(active_entry, sort_keys=True) + "\n", encoding="utf-8")

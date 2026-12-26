@@ -728,7 +728,7 @@ def _run_terminal_model_task(
         from onecode.kernel.checkpoint import write_global_wal
         write_global_wal(ctx.model_context, verified)
         verified["wal_write_status"] = "ok"
-    except OSError as ex:
+    except (OSError, ValueError) as ex:
         verified["wal_write_status"] = "failed"
         verified["wal_write_error_count"] = verified.get("wal_write_error_count", 0) + 1
         verified.setdefault("warnings", []).append(f"wal_write_failed: {type(ex).__name__}: {ex}")

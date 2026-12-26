@@ -17,7 +17,7 @@ from typing import Any, Mapping, TextIO
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
-from onecode.kernel.model_config import read_model_config, write_private_text
+from onecode.kernel.model_config import onecode_home, read_model_config, write_private_text
 from onecode.shell_state import (
     load_or_create_shell_secrets,
     redact_runtime_text,
@@ -110,6 +110,7 @@ def build_librechat_env(config: ShellLaunchConfig, base_env: Mapping[str, str] |
             "DOMAIN_CLIENT": f"http://{config.librechat_host}:{config.librechat_port}",
             "DOMAIN_SERVER": f"http://{config.librechat_host}:{config.librechat_port}",
             "MONGO_URI": f"mongodb://127.0.0.1:{config.mongo_port}/LibreChat",
+            "ONECODE_HOME": env.get("ONECODE_HOME") or str(onecode_home()),
             "ONECODE_API_BASE_URL": f"http://{config.onecode_host}:{config.onecode_port}/v1",
             "ONECODE_API_TOKEN": config.api_token,
             "ONECODE_PYTHONPATH": str(config.onecode_root / "src"),
@@ -187,6 +188,7 @@ def build_runtime_config(config: ShellLaunchConfig) -> Path:
                 "    args: ['-m', 'onecode.kernel.mcp_server']",
                 "    env:",
                 "      PYTHONPATH: '${ONECODE_PYTHONPATH}'",
+                "      ONECODE_HOME: '${ONECODE_HOME}'",
                 "      ONECODE_WORKSPACE_ROOT: '${ONECODE_WORKSPACE_ROOT}'",
                 "      ONECODE_ALLOWED_WORKSPACE_ROOTS: '${ONECODE_ALLOWED_WORKSPACE_ROOTS}'",
                 "      ONECODE_APPROVAL_MODE: '${ONECODE_APPROVAL_MODE}'",
@@ -259,6 +261,7 @@ def build_onecode_env(config: ShellLaunchConfig, base_env: Mapping[str, str] | N
     env["ONECODE_WORKSPACE_ROOT"] = str(config.workspace_root)
     env["ONECODE_ALLOWED_WORKSPACE_ROOTS"] = str(config.workspace_root)
     env["ONECODE_MODEL_TIMEOUT_SECONDS"] = str(config.model_timeout_seconds)
+    env.setdefault("ONECODE_HOME", str(onecode_home()))
     env.setdefault("ONECODE_AGENT_MODE", "terminal")
     env.setdefault("ONECODE_APPROVAL_MODE", "scoped_auto")
     env.setdefault("ONECODE_EXECUTION_SCOPE", "patch_guarded")
@@ -613,13 +616,13 @@ def ensure_local_user(config: ShellLaunchConfig, env: Mapping[str, str]) -> None
         config.email,
         "OneCode",
         "onecode",
-        config.password,
         "--email-verified=true",
     ]
     completed = subprocess.run(
         command,
         cwd=str(config.librechat_dir),
         env=dict(env),
+        input=f"{config.password}\n",
         text=True,
         capture_output=True,
         check=False,

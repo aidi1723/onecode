@@ -1,5 +1,31 @@
 # Changelog
 
+## [1.9.5] - 2026-12-26
+
+### Fixed & Hardened
+- **Compact Resumed Checkpoint Indexes & Pre-Write Manifest Validation (`checkpoint.py`)**:
+  - Removed duplicated `ready_assets` and `resume_audit_events` maps from per-checkpoint index entries inside `manifest["checkpoints"]` (retaining them at manifest top level and in each checkpoint file) to prevent quadratic manifest growth on resumed runs.
+  - Validated `manifest_metrics` before writing `checkpoints/NNNN.json` so threshold breaches no longer leave orphan checkpoint files behind.
+- **WAL Tail Integrity, Strict Segment Chaining & Audited Repair (`evidence_io.py`, `wal.py`, `run_inspection.py`, `model_terminal.py`, `workspace_recovery.py`, `web/chat_controls.py`)**:
+  - Refused appending onto incomplete non-newline-terminated JSONL tails (`jsonl_trailing_incomplete_line`) and converted `last_global_wal_hash()` decode failures into `ValueError("invalid_global_wal_json")`; widened `model_terminal.py` WAL finalization catch from `OSError` to `(OSError, ValueError)`.
+  - Added `inspect_global_wal_tail_corruption()` and extended `recovery_preview()` / `adopt_workspace_baseline()` to quarantine a crash-truncated final active-WAL line (`wal-corrupt-tail.bin`), truncate to the last valid entry, and record the recovery baseline while keeping all non-tail tampering strictly rejected.
+  - Enforced `prev_seg` inter-segment chain continuity in both `read_validated_global_wal_entries()` and `run_inspection.read_global_wal_entries()`, even when a subsequent segment omits `prev_seg`.
+  - Raised recovery baseline evidence limits from 4 MiB to 64 MiB with compact JSON encoding (`MAX_RECOVERY_EVIDENCE_BYTES`).
+- **Unicode-Safe JSONL, Relocatable Evidence Paths & Atomic I/O (`evidence_io.py`, `checkpoint.py`, `inspection.py`, `trace.py`, `agent_memory.py`, `verification_evidence.py`, `runner.py`)**:
+  - Escaped `\u0085`, `\u2028`, and `\u2029` when encoding JSONL records and switched JSONL readers to `read_jsonl_lines()` (splitting on `\n` only) so Unicode line separators cannot split records or misalign evidence-chain line numbers.
+  - Stored checkpoint index paths, evidence-chain `artifact_path`, and `write_text` checkpoint paths relative to their containing root so moved/renamed workspaces remain inspectable and resumable (still rejecting escaping absolute paths).
+  - Hardened `atomic_write_bytes()` / `atomic_write_json()` with temp-file cleanup on failure and best-effort parent directory `fsync`.
+- **Shared Signing Key, Workspace Locking & Shell Launcher (`evidence_io.py`, `wal.py`, `approval_plans.py`, `workspace_lock.py`, `runner.py`, `execution_engine.py`, `model_planning.py`, `web/api_handlers.py`, `shell_launcher.py`)**:
+  - Unified WAL and approval-plan MAC key loading through `load_or_create_mac_key()` with locked atomic replacement so truncated `< 32`-byte keys heal cleanly instead of throwing `FileExistsError`.
+  - Keyed `workspace_execution_lock()` by canonical `(st_dev, st_ino)` (fixing macOS case-variant path splits), added bounded lock wait timeouts (`ONECODE_WORKSPACE_LOCK_TIMEOUT_SECONDS`, default `300.0s`), and extended coverage to `run_task`, `execute_plan` (with `mark_plan_owned_workspace_lock` for parallel layers), `execute_model_plan`, `adopt_workspace_baseline`, and Web approval execution (`handle_onecode_plan_approval`).
+  - Forwarded `ONECODE_HOME` through `build_onecode_env()`, `build_librechat_env()`, and `mcpServers.onecode.env`, and passed LibreChat's initial user password via `stdin` instead of command-line argv in `ensure_local_user()`.
+- **Resumption, Timeout Exit & Release Rollback Guards (`context.py`, `resumption.py`, `logos_gate.py`, `release_rollback.py`)**:
+  - Loaded resume state before calling `reserve_run_id()` / creating evidence directories so failed resumes do not burn the caller's `run_id`.
+  - Caught `OSError` when hashing resume assets and classified it as `ignored` / `asset_unreadable`.
+  - Switched `LogosGate` to a daemon-worker executor so timed-out actions do not hang Python interpreter exit.
+  - Added `VERSION` / `config.json` drift checks, snapshot SHA-256 verification, and pre-restore completeness validation (with explicit `force=True` override) to `rollback_release()`.
+- **Tests**: Added `tests/test_persistence_hardening.py` (E1–E8 & Low 1–7); updated `tests/test_checkpoint.py`, `tests/test_run_plan_lifecycle_consistency.py`, `tests/test_wal.py`, and `tests/test_version.py`.
+
 ## [1.9.4] - 2026-12-26
 
 ### Fixed

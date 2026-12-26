@@ -3,6 +3,7 @@ import string
 from pathlib import Path
 
 from onecode.kernel.checkpoint import evidence_chain_hash, sha256_file, sha256_text
+from onecode.kernel.evidence_io import read_jsonl_lines
 
 
 VALID_RUN_STATUSES = {"completed", "skipped", "denied", "halted"}
@@ -199,7 +200,7 @@ def validate_trace_completion(ledger: dict, trace_path: Path) -> tuple[str | Non
         return str(trace_path), "missing_trace"
     completed_status = None
     try:
-        lines = trace_path.read_text(encoding="utf-8").splitlines()
+        lines = read_jsonl_lines(trace_path)
     except OSError:
         return str(trace_path), "trace_unreadable"
     for line in lines:
@@ -228,7 +229,7 @@ def validate_evidence_chain(chain_path: Path) -> tuple[str | None, str | None]:
     previous_hash = "0" * SHA256_HEX_LENGTH
     expected_sequence = 1
     try:
-        lines = chain_path.read_text(encoding="utf-8").splitlines()
+        lines = read_jsonl_lines(chain_path)
     except OSError:
         return str(chain_path), "evidence_chain_unreadable"
     except UnicodeDecodeError:
@@ -257,12 +258,21 @@ def validate_evidence_chain(chain_path: Path) -> tuple[str | None, str | None]:
         artifact_sha256 = record.get("artifact_sha256")
         if not isinstance(artifact_path_value, str) or not isinstance(artifact_sha256, str):
             return str(chain_path), "invalid_evidence_chain_artifact"
-        artifact_path = Path(artifact_path_value)
+        from onecode.kernel.path_guard import PathGuard, PathGuardError
+
+        candidate_artifact = Path(artifact_path_value)
+        if candidate_artifact.is_absolute():
+            artifact_path = candidate_artifact
+        else:
+            try:
+                artifact_path = PathGuard.resolve_contained(chain_path.parent, artifact_path_value)
+            except (PathGuardError, ValueError, OSError):
+                return str(chain_path), "invalid_evidence_chain_artifact"
         if not artifact_path.exists():
             return str(chain_path), "missing_evidence_chain_artifact"
         artifact_line_number = record.get("artifact_line_number")
         if isinstance(artifact_line_number, int):
-            lines_content = [l + "\n" for l in artifact_path.read_text(encoding="utf-8").splitlines()]
+            lines_content = [l + "\n" for l in read_jsonl_lines(artifact_path)]
             index = artifact_line_number - 1
             if index < 0 or index >= len(lines_content):
                 return str(chain_path), "missing_evidence_chain_artifact_line"

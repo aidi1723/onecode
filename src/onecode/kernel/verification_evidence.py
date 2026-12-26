@@ -300,8 +300,10 @@ def run_verified_unittest(
         if collector.is_alive():
             event_errors.append("event_collector_incomplete")
     errors.extend(event_errors)
+    from onecode.kernel.evidence_io import read_jsonl_lines
+
     rows: list[dict[str, Any]] = []
-    for line in events_path.read_text(encoding="utf-8").splitlines():
+    for line in read_jsonl_lines(events_path):
         try:
             row = json.loads(line)
             if row.get("run_id") != run_id or row.get("schema") != 1:
@@ -366,16 +368,20 @@ class VerificationLedger:
         self.redact = _redactor(os.environ, redact)
         self.runs: list[VerificationRun] = []
         if self.path is not None and self.path.exists():
-            for line in self.path.read_text(encoding="utf-8").splitlines():
+            from onecode.kernel.evidence_io import read_jsonl_lines
+
+            for line in read_jsonl_lines(self.path):
                 if line.strip():
                     self.runs.append(VerificationRun.from_dict(json.loads(line)))
 
     def record(self, run: VerificationRun) -> None:
+        from onecode.kernel.evidence_io import encode_jsonl_record
+
         run = VerificationRun.from_dict(self.redact(run.to_dict()))
         if self.path is not None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self.path.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(run.to_dict(), ensure_ascii=False) + "\n")
+                stream.write(encode_jsonl_record(run.to_dict(), sort_keys=False) + "\n")
                 stream.flush()
                 os.fsync(stream.fileno())
         self.runs.append(run)

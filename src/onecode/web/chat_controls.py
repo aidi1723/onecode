@@ -287,13 +287,20 @@ def format_recover_markdown(workspace: Path, arg: str) -> str:
             preview = recovery_preview(workspace)
         except (OSError, ValueError) as exc:
             return f"工作区基线预览失败：`{redact_sensitive_text(str(exc))}`"
-        return "\n".join([
+        lines = [
             "### 工作区基线恢复预览",
             f"- WAL 头：`{preview.get('wal_head')}`",
             f"- 输入摘要：`{preview.get('input_sha256')}`（{preview.get('input_files')} 个文件）",
+        ]
+        if preview.get("wal_corrupt_tail"):
+            lines.append(
+                f"- 检测到 WAL 尾部损坏：{preview.get('corrupt_tail_bytes')} 字节（采纳时将隔离归档并截断修复）"
+            )
+        lines.extend([
             "- 说明：采纳新基线仅解除 `asset_hash_mismatch`，**不会**标记测试通过。",
             "- 执行采纳：`/recover adopt <原因说明>`",
         ])
+        return "\n".join(lines)
     parts = stripped.split(maxsplit=1)
     if parts[0].lower() != "adopt" or len(parts) < 2 or not parts[1].strip():
         return "用法：`/recover`（预览）或 `/recover adopt <原因说明>`"
