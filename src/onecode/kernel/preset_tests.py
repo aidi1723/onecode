@@ -55,17 +55,18 @@ _POLYGLOT_TEST_SUFFIXES = (
 
 
 def preset_test_hashes(workspace_root: Path) -> dict[str, str]:
-    tests_dir = workspace_root / "tests"
-    if not tests_dir.is_dir():
-        return {}
     hashes: dict[str, str] = {}
-    for file_path in sorted(tests_dir.rglob("*")):
-        if "__pycache__" in file_path.parts or not file_path.is_file():
+    for root_name in ("tests", "test", "__tests__"):
+        tests_dir = workspace_root / root_name
+        if not tests_dir.is_dir():
             continue
-        if not file_path.name.casefold().endswith(_POLYGLOT_TEST_SUFFIXES):
-            continue
-        rel = file_path.relative_to(workspace_root).as_posix()
-        hashes[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+        for file_path in sorted(tests_dir.rglob("*")):
+            if "__pycache__" in file_path.parts or not file_path.is_file():
+                continue
+            if not file_path.name.casefold().endswith(_POLYGLOT_TEST_SUFFIXES):
+                continue
+            rel = file_path.relative_to(workspace_root).as_posix()
+            hashes[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
     return hashes
 
 

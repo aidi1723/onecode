@@ -6,7 +6,7 @@ import json
 from pathlib import Path
 from typing import Any, Sequence
 
-from onecode.kernel.verifier import VerifierSpec
+from onecode.kernel.verifier import VerifierSpec, is_non_certifying_verifier_result
 from onecode.kernel.verifier_inputs import snapshot_verifier_inputs
 from onecode.kernel.wal import wal_entry_hash
 
@@ -24,7 +24,8 @@ def issue_verifier_receipt(workspace: Path, specs: Sequence[VerifierSpec], sandb
                            results: list[dict], revision: dict[str, str]) -> dict | None:
     if (not specs or len(results) != len(specs)
             or [item.get('id') for item in results] != [spec.id for spec in specs]
-            or any(item.get('status') != 'passed' for item in results)):
+            or any(item.get('status') != 'passed' for item in results)
+            or all(is_non_certifying_verifier_result(item) for item in results)):
         return None
     try:
         if snapshot_verifier_inputs(workspace) != revision:
@@ -42,7 +43,9 @@ def verifier_receipt_is_current(result: dict, workspace: Path, specs: Sequence[V
     results = result.get('verifier_results')
     if result.get('verifier_integrity_error') or not isinstance(receipt, dict) or not isinstance(results, list):
         return False
-    if not specs or len(results) != len(specs) or any(item.get('status') != 'passed' for item in results):
+    if (not specs or len(results) != len(specs)
+            or any(item.get('status') != 'passed' for item in results)
+            or all(is_non_certifying_verifier_result(item) for item in results)):
         return False
     try:
         return (receipt.get('version') == 1 and isinstance(receipt.get('hash'), str)

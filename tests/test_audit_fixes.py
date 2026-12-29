@@ -236,12 +236,19 @@ class SandboxEnvAndLifecycleTests(unittest.TestCase):
             )
             mixed = PathGuard.detect_command_workspace_escape(
                 ws,
-                ["sh", "-c", "printf '#!/bin/sh\\necho ok\\n' > /tmp/x.sh && grep /tmp /proc/mounts"],
+                ["sh", "-c", "printf '#!/bin/sh\\necho ok\\n' > x.sh && grep foo /proc/mounts"],
             )
             self.assertIsNotNone(mixed)
             assert mixed is not None
             self.assertIn("'/proc/mounts'", mixed)
             self.assertNotIn("'/bin/sh'", mixed)
+            tmp_write = PathGuard.detect_command_workspace_escape(
+                ws,
+                ["sh", "-c", "printf '#!/bin/sh\\necho ok\\n' > /tmp/x.sh"],
+            )
+            self.assertIsNotNone(tmp_write)
+            assert tmp_write is not None
+            self.assertIn("'/tmp/x.sh'", tmp_write)
             bad_shebang = PathGuard.detect_command_workspace_escape(ws, ["sh", "-c", "printf '#!/etc/passwd\\n'"])
             self.assertIsNotNone(bad_shebang)
             assert bad_shebang is not None

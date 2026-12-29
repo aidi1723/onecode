@@ -1349,16 +1349,22 @@ def _parse_test_assertion_counts(
             return _parse_project_script_counts(stdout, stderr, exit_code)
         return (1, 1) if exit_code == 0 else (0, 1)
     text = f"{stdout}\n{stderr}"
-    if exit_code == 0 and re.search(r"^\s*(?:FAIL:|ERROR:|FAILED\s|ERROR\s)", text, re.MULTILINE):
-        return None
     if runner == "unittest":
+        if exit_code == 0 and re.search(r"^\s*(?:FAIL:|ERROR:|FAILED\s|ERROR\s)", text, re.MULTILINE):
+            return None
         from onecode.kernel.verifier import parse_unittest_assertion_counts
 
         return parse_unittest_assertion_counts(stdout, stderr, exit_code)
     if runner in {"cargo", "go", "npm", "node"}:
+        if runner == "node" and exit_code == 0 and re.search(
+            r"^\s*(?:FAIL:|ERROR:|FAILED\s|ERROR\s)", text, re.MULTILINE
+        ):
+            return None
         from onecode.kernel.runner_counts import parse_native_test_counts
 
         return parse_native_test_counts(runner, stdout, stderr, exit_code)
+    if exit_code == 0 and re.search(r"^\s*(?:FAIL:|ERROR:|FAILED\s|ERROR\s)", text, re.MULTILINE):
+        return None
     if runner in {"pytest", "py.test"}:
         summaries = [line for line in text.splitlines()
                      if re.match(r"^\s*=*\s*\d+\s+(?:passed|failed|errors?|skipped|xfailed|xpassed|deselected)\b", line)]

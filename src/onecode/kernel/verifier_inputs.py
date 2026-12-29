@@ -17,8 +17,9 @@ MAX_SNAPSHOT_DEPTH = 128
 _EXCLUDED_DIRS = frozenset({
     ".git", ".venv", "venv", "node_modules", ".tox", ".nox", "__pycache__",
     ".pytest_cache", ".mypy_cache", ".ruff_cache",
-    ".cargo", ".pnpm-store", ".next", ".nuxt", ".turbo", ".cache",
+    ".pnpm-store", ".next", ".nuxt", ".turbo", ".cache",
 })
+_EXCLUDED_CARGO_SUBDIRS = frozenset({"registry", "git", "bin"})
 _EVIDENCE_DIRS = frozenset({
     ".onecode/runs", ".onecode/run-ids", ".onecode/subagents", ".onecode/profile-registry",
 })
@@ -30,8 +31,12 @@ _EVIDENCE_FILES = frozenset({
 
 def _excluded(relative: str, *, exclude_rust_target: bool = False) -> bool:
     name = relative.rsplit("/", 1)[-1]
-    if exclude_rust_target and relative == "target":
+    if exclude_rust_target and name == "target":
         return True
+    parts = relative.split("/")
+    for idx, part in enumerate(parts[:-1]):
+        if part == ".cargo" and parts[idx + 1] in _EXCLUDED_CARGO_SUBDIRS:
+            return True
     rotated_wal = (relative.startswith('.onecode/global-ledger.') and relative.endswith('.jsonl')
                    and relative.removeprefix('.onecode/global-ledger.').removesuffix('.jsonl').isdigit())
     return (name in _EXCLUDED_DIRS or relative in _EVIDENCE_DIRS or relative in _EVIDENCE_FILES or rotated_wal
@@ -46,6 +51,7 @@ def _entries(descriptor: int, relative: str, budget: list[int], *, count: bool,
              exclude_rust_target: bool = False) -> dict[str, os.stat_result]:
     entries = {}
     scanned = 0
+    raw_entries: list[os.DirEntry[str]] = []
     with os.scandir(descriptor) as iterator:
         for entry in iterator:
             scanned += 1
@@ -53,9 +59,12 @@ def _entries(descriptor: int, relative: str, budget: list[int], *, count: bool,
                 budget[0] += 1
             if scanned > MAX_SNAPSHOT_ENTRIES or budget[0] > MAX_SNAPSHOT_ENTRIES:
                 raise PathGuardError("verifier input entry limit exceeded")
-            child = f"{relative}/{entry.name}" if relative else entry.name
-            if not _excluded(child, exclude_rust_target=exclude_rust_target):
-                entries[entry.name] = entry.stat(follow_symlinks=False)
+            raw_entries.append(entry)
+    dir_has_cargo = exclude_rust_target or any(entry.name == "Cargo.toml" for entry in raw_entries)
+    for entry in raw_entries:
+        child = f"{relative}/{entry.name}" if relative else entry.name
+        if not _excluded(child, exclude_rust_target=dir_has_cargo):
+            entries[entry.name] = entry.stat(follow_symlinks=False)
     return entries
 
 
@@ -126,11 +135,10 @@ def snapshot_verifier_inputs(workspace: Path) -> dict[str, str]:
     file-read access. Callers must not put the manifest or file bytes in prompts.
     """
     root = workspace.resolve(strict=True)
-    exclude_rust_target = (root / "Cargo.toml").is_file()
     descriptor = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         result: dict[str, str] = {}
-        _walk_inputs(descriptor, root, "", [0, 0], result, exclude_rust_target=exclude_rust_target)
+        _walk_inputs(descriptor, root, "", [0, 0], result, exclude_rust_target=False)
         return result
     finally:
         os.close(descriptor)

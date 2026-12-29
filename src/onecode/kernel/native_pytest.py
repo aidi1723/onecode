@@ -28,6 +28,7 @@ except ImportError:
     sys.exit(2)
 sys.path.insert(0, str(root))
 selected, reports, collection_errors = [], {}, []
+xfailed_nodes, xpassed_nodes = set(), set()
 completed = False
 observer_error = False
 class Observer:
@@ -42,18 +43,35 @@ class Observer:
         if report.when in phases:
             observer_error = True
         phases[report.when] = report.outcome
+        if getattr(report, 'wasxfail', None) is not None:
+            if report.outcome == 'skipped':
+                xfailed_nodes.add(report.nodeid)
+            elif report.outcome == 'passed':
+                xpassed_nodes.add(report.nodeid)
     def pytest_sessionfinish(self, session, exitstatus):
         global completed
         completed = True
 observer = Observer()
 tests_dir = (root / 'tests').resolve()
 raw_args = list(sys.argv[1:])
+def _has_outside_conftest():
+    excluded = {'.git', '.venv', 'venv', 'node_modules', '__pycache__', '.tox', '.nox'}
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if d not in excluded]
+        if 'conftest.py' in filenames:
+            try:
+                resolved = (Path(dirpath) / 'conftest.py').resolve()
+            except OSError:
+                return True
+            if not resolved.is_relative_to(tests_dir):
+                return True
+    return False
 def _targets_inside_tests(args):
     positional = []
     idx = 0
     while idx < len(args):
         val = args[idx]
-        if val in {'-k', '-m'}:
+        if val in {'-k', '-m', '-o', '-c', '-p', '--rootdir', '--ignore', '--ignore-glob'}:
             idx += 2
             continue
         if val.startswith('-'):
@@ -62,7 +80,7 @@ def _targets_inside_tests(args):
         positional.append(val)
         idx += 1
     if not positional:
-        return True
+        return not _has_outside_conftest()
     for target in positional:
         node_path = target.split('::', 1)[0]
         try:
@@ -86,12 +104,16 @@ code = int(pytest.main([*conftest_args, '-o', 'addopts=', '-o', 'required_plugin
                         '-p', 'no:cacheprovider', *raw_args], plugins=[observer]))
 coherent = completed and not observer_error and not collection_errors and len(selected) == len(set(selected))
 coherent = coherent and set(selected) == set(reports)
+xfailed = sum(nid in xfailed_nodes and 'failed' not in phases.values() for nid, phases in reports.items())
+xpassed = sum(nid in xpassed_nodes and 'failed' not in phases.values() for nid, phases in reports.items())
 passed = sum(set(phases) == {'setup', 'call', 'teardown'} and all(status == 'passed' for status in phases.values())
-             for phases in reports.values())
-skipped = sum('skipped' in phases.values() and 'failed' not in phases.values() for phases in reports.values())
+             and nid not in xpassed_nodes for nid, phases in reports.items())
+skipped = sum('skipped' in phases.values() and 'failed' not in phases.values()
+              and nid not in xfailed_nodes for nid, phases in reports.items())
 failed = sum('failed' in phases.values() for phases in reports.values())
 emit('ONECODE_PYTEST_COMPLETION=' + dumps({'token': token, 'completed': coherent,
-    'selected': len(selected), 'passed': passed, 'skipped': skipped, 'failed': failed, 'exit_code': code}, sort_keys=True) + '\n')
+    'selected': len(selected), 'passed': passed, 'skipped': skipped, 'failed': failed,
+    'xfailed': xfailed, 'xpassed': xpassed, 'exit_code': code}, sort_keys=True) + '\n')
 sys.exit(code)
 '''
 
@@ -121,9 +143,11 @@ def pytest_completion_details(stdout: str, stderr: str, exit_code: int,
         return None
     skipped = row.get('skipped', 0)
     failed = row.get('failed', 0)
-    if type(skipped) is not int or skipped < 0 or type(failed) is not int or failed < 0:
+    xfailed = row.get('xfailed', 0)
+    xpassed = row.get('xpassed', 0)
+    if any(type(v) is not int or v < 0 for v in (skipped, failed, xfailed, xpassed)):
         return None
-    if row['passed'] + skipped + failed > row['selected']:
+    if row['passed'] + skipped + failed + xfailed + xpassed > row['selected']:
         return None
     return row['passed'], row['selected'], skipped, failed
 

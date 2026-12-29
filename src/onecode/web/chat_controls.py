@@ -252,7 +252,7 @@ def format_verify_markdown(workspace: Path, verifier_arg: str) -> str:
         f"### Verifier 结果：`{checked.id}` -> `{checked.status}`",
         f"- 退出码：`{checked.exit_code}` | 原因：`{checked.reason}` | 耗时：`{checked.duration_ms}ms`",
     ]
-    tail = (checked.stderr_tail or checked.stdout_tail or "").strip()
+    tail = redact_sensitive_text((checked.stderr_tail or checked.stdout_tail or "").strip())
     if tail:
         lines.append("```\n" + tail[-1200:] + "\n```")
     return "\n".join(lines)
@@ -358,9 +358,9 @@ def _parse_tool_sse_response(response: Any) -> dict[str, Any]:
         if received > 2_000_000:
             raise ValueError("tool chat stream exceeds maximum size")
         line = raw_line.decode("utf-8", errors="replace").strip()
-        if not line or not line.startswith("data: "):
+        if not line or not line.startswith("data:"):
             continue
-        data_str = line[6:]
+        data_str = line[5:].lstrip(" ")
         if data_str == "[DONE]":
             break
         try:

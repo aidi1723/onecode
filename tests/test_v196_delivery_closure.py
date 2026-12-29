@@ -369,7 +369,8 @@ class V196DeliveryClosureTests(unittest.TestCase):
 
             cmd = build_docker_command(SandboxConfig(workspace=ws, image="rust:1.80"), ["cargo", "test"])
             self.assertIn("/tmp/cargo-build:rw,exec,nosuid,nodev,size=128m", cmd)
-            self.assertIn("CARGO_HOME=/tmp/cargo-build/cargo", cmd)
+            self.assertIn("CARGO_TARGET_DIR=/tmp/cargo-build/target", cmd)
+            self.assertNotIn("CARGO_HOME=/tmp/cargo-build/cargo", cmd)
             self.assertIn("TMPDIR=/tmp/cargo-build", cmd)
 
             # run_sandbox_smoke uses /bin/sh instead of python.

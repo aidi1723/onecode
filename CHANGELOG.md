@@ -1,5 +1,30 @@
 # Changelog
 
+## [1.9.7] - 2026-12-29
+
+### Fixed & Hardened
+- **Mixed Approval Plan Integrity & DAG Safety (`model_planning.py`)**:
+  - Fingerprinted `write_text` and `patch_text` operations by content / `search_block` / `replace_block` inside `execution_plan_from_model_plan()` so distinct hunks or rewrites targeting the same file are preserved instead of silently deduplicated.
+  - Partitioned transitive dependents of mutating steps out of `prior_ids` and added Kahn-algorithm DAG cycle validation (`_assert_acyclic_steps`) to reject cyclic plans.
+  - Computed `requested_count`, `step_count`, and `tool_names` in `pending_approval_result()` from the compiled `ExecutionPlan`.
+- **Unittest, Pytest & Compileall Verification Boundaries (`verifier.py`, `run_inspection.py`, `verifier_receipts.py`, `terminal_acceptance.py`, `terminal_evidence.py`, `phased_terminal.py`, `native_pytest.py`, `native_verifiers.py`, `runner_counts.py`)**:
+  - Hardened `UNITTEST_GUARD` against both `TestCase().skipTest()` inside production code (full traceback stack inspection) and runtime mutation of `__unittest_skip__` (pre-run collection snapshot).
+  - Centralized `is_compileall_command()` (handling `-O` and `-mcompileall` flag forms) and `is_non_certifying_verifier_result()` in `verifier.py`, blocking certifying `verifier_receipt` issuance, `target_verification_passed()`, and `verified_finish` for syntax-only `compileall` runs.
+  - Evaluated valid `ONECODE_PYTEST_COMPLETION` receipts before text `ERROR:`/`FAIL:` heuristics, restricted raw `ERROR:`/`FAIL:` text blocking to `node --test` (fixing colored/logged Vitest runs), added `wasxfail` (`xfailed`/`xpassed`) tracking to `PYTEST_GUARD`, and verified no outside `conftest.py` exists before enabling `--confcutdir` on bare `pytest` invocations.
+  - Extended ANSI stripping to cover OSC sequences and tightened Go verbose package-footer detection to require matching `PASS`/`FAIL` summary headers so fake log lines cannot split blocks or duplicate counts.
+- **Rust Anti-Tamper Lexer, Offline Cargo & Polyglot Test Protection (`terminal_tamper_guard.py`, `sandbox.py`, `verifier_inputs.py`, `checkpoint.py`, `preset_tests.py`, `verifier.py`)**:
+  - Replaced regex-based Rust inline test extraction with a Rust-aware lexer handling comments, raw/byte strings (`r#*"..."#*`), lifetimes (`'static`), char literals, and balanced `#[cfg(all(test, ...))]` attributes, comparing original blocks as an ordered subsequence so newly prepended test blocks do not trigger false alarms.
+  - Switched Rust sandbox env from overriding `CARGO_HOME` to `CARGO_TARGET_DIR=/tmp/cargo-build/target` so offline images keep pre-populated crates visible.
+  - Excluded nested `target/` directories adjacent to any `Cargo.toml` while hashing `.cargo/config.toml` / `.cargo/config` (still excluding `.cargo/{registry,git,bin}`).
+  - Extended `global_wal_preset_test_entries()`, `preset_test_hashes()`, and Docker read-only mounts to cover polyglot test trees (`tests/`, `test/`, `__tests__/`, `*_test.go`) while rejecting escaping/hidden/absolute paths.
+- **Path Guard, HTTP/API Validation, Redaction & Runtime Hardening (`path_guard.py`, `web/api.py`, `web/api_handlers.py`, `execution_tools.py`, `mcp_server.py`, `web/chat_controls.py`, `workspace_lock.py`, `model_provider.py`, `shell_launcher.py`, `wal.py`, `http_safety.py`)**:
+  - Added `/Volumes`, `/mnt`, `/srv`, `/Library`, `/Applications`, `/tmp`, and `/private/tmp` to `HOST_DENIED_ROOTS` while preserving `/dev/null` and explicit sandbox scratch env dirs (`/tmp/go-build`, `/tmp/cargo-build`); matched quoted redirection targets for control-plane and sensitive-read checks.
+  - Rejected chunked `POST /v1/onecode/audit-self` without `Content-Length` (`411`), invalid/negative `Content-Length` (`400`), and non-string `workspace` values (`400 invalid_workspace`).
+  - Stripped fallback API keys, extracted URL `userinfo` passwords from configured/fallback endpoints, and redacted MCP and chat verifier tails.
+  - Canonicalized workspace lock keys by resolved on-disk entry spelling so keys stay stable across `mkdir()` while preserving case-insensitive filesystem coalescing.
+  - Accepted `data:{...}` SSE lines without a mandatory space, matched `Content-Type` case-insensitively, retried retryable `ModelProviderError` exceptions, switched `append_bounded_log()` to an `O_APPEND` fast path within budget, used `hmac.compare_digest()` for WAL hash checks, and stripped `x-api-key` on cross-origin redirects.
+- **Tests**: Added `tests/test_v197_cross_audit_closure.py` covering all 22 fixes; updated `tests/test_terminal_explicit_verifiers.py`, `tests/test_v196_delivery_closure.py`, and `tests/test_version.py`.
+
 ## [1.9.6] - 2026-12-29
 
 ### Fixed & Hardened

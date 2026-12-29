@@ -324,13 +324,15 @@ def _verify(workspace: Path, verifier: str | None = None) -> dict[str, Any]:
             spec,
             sandbox_config=SandboxConfig(workspace=workspace, timeout_seconds=60),
         )
+        from onecode.kernel.execution_tools import redact_sensitive_text
+
         return {
             "status": checked.status,
             "reason": checked.reason,
             "verifier_id": checked.id,
             "exit_code": checked.exit_code,
-            "stdout_tail": checked.stdout_tail[-1000:],
-            "stderr_tail": checked.stderr_tail[-1000:],
+            "stdout_tail": redact_sensitive_text(checked.stdout_tail[-1000:]),
+            "stderr_tail": redact_sensitive_text(checked.stderr_tail[-1000:]),
             "workspace": str(workspace),
         }
     from onecode.kernel.native_verifiers import (
@@ -390,6 +392,8 @@ def _verifier_presets(workspace: Path) -> dict[str, Any]:
 def _compact_verifier_items(raw_items: Any) -> list[dict[str, Any]]:
     if not isinstance(raw_items, list):
         return []
+    from onecode.kernel.execution_tools import redact_sensitive_text
+
     compact: list[dict[str, Any]] = []
     for item in raw_items:
         if not isinstance(item, dict):
@@ -399,7 +403,7 @@ def _compact_verifier_items(raw_items: Any) -> list[dict[str, Any]]:
             "status": item.get("status"),
             "reason": item.get("reason"),
             "exit_code": item.get("exit_code"),
-            "stderr_tail": str(item.get("stderr_tail") or "")[-400:],
+            "stderr_tail": redact_sensitive_text(str(item.get("stderr_tail") or "")[-400:]),
         })
     return compact
 

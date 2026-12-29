@@ -510,9 +510,9 @@ def _read_streaming_chat_response(response: Any, *, max_bytes: int = MAX_RESPONS
             line = raw_line.decode("utf-8").strip()
         except UnicodeDecodeError as exc:
             raise ModelProviderError("model stream contained invalid UTF-8 bytes", retryable=True) from exc
-        if not line or not line.startswith("data: "):
+        if not line or not line.startswith("data:"):
             continue
-        data_str = line[6:]
+        data_str = line[5:].lstrip(" ")
         if data_str == "[DONE]":
             break
         try:
@@ -630,7 +630,7 @@ def _read_wire_response(response: Any, deadline: float) -> dict[str, Any]:
         if headers is None and callable(getattr(response, 'info', None)):
             headers = response.info()
         content_type = str(headers.get('Content-Type', '') or '') if headers is not None and hasattr(headers, 'get') else ''
-        payload = (_read_streaming_chat_response(response, deadline=deadline) if 'text/event-stream' in content_type
+        payload = (_read_streaming_chat_response(response, deadline=deadline) if 'text/event-stream' in content_type.lower()
                    else json.loads(read_bounded_response(response).decode('utf-8')))
         return payload
 
@@ -778,6 +778,29 @@ def _raise_http_model_error(
         budget_state=budget_state,
     ) from exc
 
+def _handle_model_provider_error(
+    exc: ModelProviderError,
+    budget: Any,
+    attempt: int,
+    max_attempts: int,
+    wire_receipt: dict[str, Any] | None,
+) -> bool:
+    budget_state, blocked = _failed_model_request_state(budget)
+    if exc.retryable is True and not blocked:
+        should_retry, budget_state, blocked = _retry_backoff_or_block(
+            budget, attempt, max_attempts, budget_state, blocked,
+        )
+        if should_retry:
+            return True
+    if budget_state is not None:
+        exc.budget_state = budget_state
+    if blocked:
+        exc.retryable = False
+    if wire_receipt is not None:
+        wire_receipt["status"] = "failed"
+    return False
+
+
 def _post_model_json_direct(
     endpoint: str,
     api_key: str,
@@ -919,13 +942,8 @@ def _post_model_json_direct(
             raise ModelProviderError("model response exceeds maximum size", retryable=False,
                                      budget_state=budget_state) from exc
         except ModelProviderError as exc:
-            budget_state, blocked = _failed_model_request_state(budget)
-            if budget_state is not None:
-                exc.budget_state = budget_state
-            if blocked:
-                exc.retryable = False
-            if wire_receipt is not None:
-                wire_receipt["status"] = "failed"
+            if _handle_model_provider_error(exc, budget, attempt, max_attempts, wire_receipt):
+                continue
             raise
     else:
         if wire_receipt is not None:

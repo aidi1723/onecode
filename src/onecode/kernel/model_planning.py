@@ -89,26 +89,72 @@ def _declared_execution_steps(plan: ModelPlan) -> list[ExecutionStep]:
     ]
 
 
+def _assert_acyclic_steps(steps: list[ExecutionStep]) -> None:
+    step_ids = {step.id for step in steps}
+    deps_by_id = {step.id: [dep for dep in step.depends_on if dep in step_ids] for step in steps}
+    indegree = {step_id: len(deps) for step_id, deps in deps_by_id.items()}
+    children: dict[str, list[str]] = {step_id: [] for step_id in step_ids}
+    for step_id, deps in deps_by_id.items():
+        for dep in deps:
+            children[dep].append(step_id)
+    queue = [step_id for step_id, deg in indegree.items() if deg == 0]
+    visited = 0
+    while queue:
+        current = queue.pop()
+        visited += 1
+        for child in children[current]:
+            indegree[child] -= 1
+            if indegree[child] == 0:
+                queue.append(child)
+    if visited != len(step_ids):
+        raise ValueError("execution_plan contains dependency cycle")
+
+
+def _tool_op_fingerprint(tool_name: str, params: dict[str, Any]) -> tuple[str, ...]:
+    path = str(params.get("path") or "")
+    if tool_name == "write_text":
+        return (tool_name, path, str(params.get("content") or ""))
+    if tool_name == "patch_text":
+        return (
+            tool_name,
+            path,
+            str(params.get("search_block") or ""),
+            str(params.get("replace_block") or ""),
+        )
+    return (tool_name, path)
+
+
 def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
     declared = _declared_execution_steps(plan) if plan.execution_steps else []
     if not plan.assets and not plan.patches:
+        _assert_acyclic_steps(declared)
         return ExecutionPlan(task=plan.task, steps=declared)
 
     declared_ids = {step.id for step in declared}
-    existing_ops: set[tuple[str, str]] = {
-        (tool.tool_name, str(tool.params.get("path") or ""))
+    existing_ops: set[tuple[str, ...]] = {
+        _tool_op_fingerprint(tool.tool_name, tool.params)
         for step in declared
         for tool in step.tool_calls
         if tool.tool_name in {"write_text", "patch_text"}
     }
-    readonly_declared = [
-        step for step in declared
-        if not any(tool.tool_name in _MUTATING_MODEL_TOOLS for tool in step.tool_calls)
-    ]
     mutating_declared = [
         step for step in declared
         if any(tool.tool_name in _MUTATING_MODEL_TOOLS for tool in step.tool_calls)
     ]
+    dependents: dict[str, set[str]] = {}
+    for step in declared:
+        for dep in step.depends_on:
+            dependents.setdefault(dep, set()).add(step.id)
+    post_mutation_ids = {step.id for step in mutating_declared}
+    frontier = list(post_mutation_ids)
+    while frontier:
+        cur = frontier.pop()
+        for nxt in dependents.get(cur, ()):
+            if nxt not in post_mutation_ids:
+                post_mutation_ids.add(nxt)
+                frontier.append(nxt)
+    readonly_declared = [step for step in declared if step.id not in post_mutation_ids]
+    post_declared = [step for step in declared if step.id in post_mutation_ids]
     prior_ids = [step.id for step in readonly_declared]
 
     def _unique_id(prefix: str, index: int) -> str:
@@ -126,8 +172,10 @@ def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
 
     asset_steps: list[ExecutionStep] = []
     for index, asset in enumerate(plan.assets, start=1):
-        if ("write_text", asset.path) in existing_ops:
+        fp: tuple[str, ...] = ("write_text", asset.path, asset.content)
+        if fp in existing_ops:
             continue
+        existing_ops.add(fp)
         asset_steps.append(
             ExecutionStep(
                 id=_unique_id("asset", index),
@@ -145,8 +193,10 @@ def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
 
     patch_steps: list[ExecutionStep] = []
     for index, patch in enumerate(plan.patches, start=1):
-        if ("patch_text", patch.path) in existing_ops:
+        fp = ("patch_text", patch.path, patch.search_block, patch.replace_block)
+        if fp in existing_ops:
             continue
+        existing_ops.add(fp)
         patch_steps.append(
             ExecutionStep(
                 id=_unique_id("patch", index),
@@ -166,20 +216,24 @@ def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
         )
     patch_step_ids = [step.id for step in patch_steps]
     mutation_deps = [*asset_step_ids, *patch_step_ids]
-    wired_mutating = [
+    mutating_ids = {step.id for step in mutating_declared}
+    wired_post = [
         ExecutionStep(
             id=step.id,
             description=step.description,
-            depends_on=list(dict.fromkeys([*step.depends_on, *mutation_deps])),
+            depends_on=(
+                list(dict.fromkeys([*step.depends_on, *mutation_deps]))
+                if step.id in mutating_ids
+                else list(step.depends_on)
+            ),
             mode=step.mode,
             tool_calls=list(step.tool_calls),
         )
-        for step in mutating_declared
+        for step in post_declared
     ]
-    return ExecutionPlan(
-        task=plan.task,
-        steps=[*readonly_declared, *asset_steps, *patch_steps, *wired_mutating],
-    )
+    all_steps = [*readonly_declared, *asset_steps, *patch_steps, *wired_post]
+    _assert_acyclic_steps(all_steps)
+    return ExecutionPlan(task=plan.task, steps=all_steps)
 
 
 def asset_patch_steps_approved(plan: ModelPlan, approval_callback: Callable[[ExecutionStep], bool]) -> bool:
@@ -523,7 +577,8 @@ def pending_approval_result(
             "user_task": user_task[:4000],
         },
     )
-    tool_names = [tool.tool_name for step in plan.execution_steps for tool in step.tool_calls]
+    compiled_plan = execution_plan_from_model_plan(plan)
+    tool_names = [tool.tool_name for step in compiled_plan.steps for tool in step.tool_calls]
     return {
         "run_id": model_context.run_id,
         "status": "halted",
@@ -534,7 +589,7 @@ def pending_approval_result(
         "trace_path": str(trace_path),
         "manifest_path": None,
         "ledger_path": None,
-        "requested_count": len(plan.execution_steps) or len(plan.assets) + len(plan.patches),
+        "requested_count": len(compiled_plan.steps),
         "completed_count": 0,
         "skipped_count": 0,
         "failed_count": 0,
@@ -543,7 +598,7 @@ def pending_approval_result(
         "plan_sha256": stored.plan_sha256,
         "plan_summary": {
             "task": plan.task,
-            "step_count": len(plan.execution_steps),
+            "step_count": len(compiled_plan.steps),
             "asset_count": len(plan.assets),
             "patch_count": len(plan.patches),
             "tool_names": tool_names,

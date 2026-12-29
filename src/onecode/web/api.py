@@ -347,19 +347,27 @@ class OneCodeRequestHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(error_payload("unauthorized", "invalid OneCode API token"), status_code=401)
                 return
-            raw_len = self.headers.get("Content-Length") or "0"
-            try:
-                content_length = int(raw_len)
-            except ValueError:
+            transfer_encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
+            raw_len_header = self.headers.get("Content-Length")
+            if "chunked" in transfer_encoding and raw_len_header is None:
+                self._send_json(error_payload("length_required", "Content-Length header is required"), status_code=411)
+                return
+            if raw_len_header is not None:
+                try:
+                    content_length = int(raw_len_header)
+                except ValueError:
+                    self._send_json(error_payload("invalid_content_length", "Content-Length must be a non-negative integer"), status_code=400)
+                    return
+                if content_length < 0:
+                    self._send_json(error_payload("invalid_content_length", "Content-Length must be a non-negative integer"), status_code=400)
+                    return
+            else:
                 content_length = 0
             if content_length > 0:
                 body = self._read_json_or_send_error()
                 if body is None:
                     return
-                if isinstance(body, dict) and body.get("workspace"):
-                    payload, status_code = handle_onecode_audit_self(body)
-                else:
-                    payload, status_code = handle_onecode_audit_self()
+                payload, status_code = handle_onecode_audit_self(body if isinstance(body, dict) else {})
             else:
                 payload, status_code = handle_onecode_audit_self()
             self._send_json(payload, status_code=status_code)

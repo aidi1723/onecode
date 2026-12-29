@@ -240,8 +240,25 @@ class PathGuard:
                     continue
                 if not cls._denied_host_root(resolved):
                     continue
+                if cls._is_allowed_sandbox_scratch(part, match.start(), resolved):
+                    continue
                 return f"Absolute path '{token}' escapes workspace boundary"
         return None
+
+    _SANDBOX_SCRATCH_ENV_PREFIXES = ("TMPDIR=", "GOTMPDIR=", "GOCACHE=", "CARGO_TARGET_DIR=")
+    _SANDBOX_SCRATCH_ROOTS = (
+        Path("/tmp/go-build"),
+        Path("/private/tmp/go-build"),
+        Path("/tmp/cargo-build"),
+        Path("/private/tmp/cargo-build"),
+    )
+
+    @classmethod
+    def _is_allowed_sandbox_scratch(cls, part: str, start: int, resolved: Path) -> bool:
+        prefix = part[:start]
+        if not any(prefix.endswith(env_key) for env_key in cls._SANDBOX_SCRATCH_ENV_PREFIXES):
+            return False
+        return any(resolved == base or base in resolved.parents for base in cls._SANDBOX_SCRATCH_ROOTS)
 
     HOST_DENIED_ROOTS = (
         "/etc",
@@ -253,6 +270,13 @@ class PathGuard:
         "/root",
         "/home",
         "/Users",
+        "/Volumes",
+        "/mnt",
+        "/srv",
+        "/Library",
+        "/Applications",
+        "/tmp",
+        "/private/tmp",
         "/private/etc",
         "/private/var",
         "/proc",
@@ -883,8 +907,11 @@ def _detect_command_control_plane_tamper(
     is_shell = len(parts) >= 3 and shell_exe in {"bash", "sh", "zsh", "dash"} and parts[1] in {"-c", "-lc", "-cl"}
     if is_shell:
         cmd_str = parts[2]
-        for target in re.findall(r"(?:>>?|tee\s+(?:-[a-z0-9-]+\s+)*)\s*([^\s;|<>&\"']+)", cmd_str):
-            clean_target = target.strip().strip('"\'')
+        for match in re.finditer(
+            r"(?:>>?|tee\s+(?:-[a-z0-9-]+\s+)*)\s*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s;|<>&\"']+))",
+            cmd_str,
+        ):
+            clean_target = (match.group(1) or match.group(2) or match.group(3)).strip()
             if cls.is_control_plane_path(clean_target):
                 return f"Shell redirection targets protected control plane path '{clean_target}'"
         for sub_clean in (sub.strip() for sub in re.split(r"[;&|\n]+", cmd_str) if sub.strip()):
@@ -943,8 +970,8 @@ def _detect_command_sensitive_read(
     else:
         cmd_str = " ".join(str(p) for p in parts)
 
-    for target in re.findall(r"<\s*([^\s;|<>&\"']+)", cmd_str):
-        clean = target.strip().strip('"\'')
+    for match in re.finditer(r"<\s*(?:\"([^\"\r\n]+)\"|'([^'\r\n]+)'|([^\s;|<>&\"']+))", cmd_str):
+        clean = (match.group(1) or match.group(2) or match.group(3)).strip()
         if cls.is_sensitive_read_path(Path(clean)):
             return f"Input redirection reads protected sensitive path '{clean}'"
 

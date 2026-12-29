@@ -157,7 +157,19 @@ def _test_ids(tests):
             yield from _test_ids(test)
         else:
             yield test.id()
+def _iter_test_objects(tests):
+    for test in tests:
+        if isinstance(test, unittest.TestSuite):
+            yield from _iter_test_objects(test)
+        else:
+            yield test
 _collected = list(_test_ids(suite))
+_predeclared_skips = set()
+for _t in _iter_test_objects(suite):
+    _mname = getattr(_t, "_testMethodName", "")
+    _meth = getattr(_t, _mname, None) if _mname else None
+    if bool(getattr(_t, "__unittest_skip__", False) or getattr(_meth, "__unittest_skip__", False)):
+        _predeclared_skips.add(_t.id())
 _started = []
 _stopped = []
 _succeeded = []
@@ -231,27 +243,33 @@ class _SealedResult(unittest.TextTestResult):
         _stopped.append(test.id())
         return super().stopTest(test)
     def addSkip(self, test, reason):
-        method_name = getattr(test, "_testMethodName", "")
-        method = getattr(test, method_name, None) if method_name else None
-        declared = bool(getattr(test, "__unittest_skip__", False) or getattr(method, "__unittest_skip__", False))
+        declared = test.id() in _predeclared_skips
         if not declared:
             tb = sys.exc_info()[2]
-            innermost = None
+            if tb is None:
+                # Runtime mutation of __unittest_skip__ bypasses SkipTest raising.
+                _external_skips.append(test.id())
+                return super().addSkip(test, reason)
+            tests_dir = root / "tests"
+            tests_resolved = tests_dir.resolve() if tests_dir.is_dir() else root
+            unittest_dir = Path(unittest.__file__).resolve().parent
+            saw_external = False
             while tb is not None:
-                innermost = tb
-                tb = tb.tb_next
-            if innermost is not None:
-                code_file = innermost.tb_frame.f_code.co_filename
+                code_file = tb.tb_frame.f_code.co_filename
                 try:
                     resolved = Path(code_file).resolve()
-                    tests_dir = root / "tests"
-                    unittest_dir = Path(unittest.__file__).resolve().parent
-                    inside_tests = resolved.is_relative_to(tests_dir.resolve() if tests_dir.is_dir() else root)
+                    inside_root = resolved.is_relative_to(root)
+                    inside_tests = resolved.is_relative_to(tests_resolved)
                     inside_stdlib = resolved.is_relative_to(unittest_dir)
-                    if not inside_tests and not inside_stdlib:
-                        _external_skips.append(test.id())
+                    if inside_root and not inside_tests and not inside_stdlib:
+                        saw_external = True
+                        break
                 except OSError:
-                    _external_skips.append(test.id())
+                    saw_external = True
+                    break
+                tb = tb.tb_next
+            if saw_external:
+                _external_skips.append(test.id())
         return super().addSkip(test, reason)
     def addSuccess(self, test):
         _succeeded.append(test.id())
@@ -437,13 +455,19 @@ def verifier_allows_skipped(spec_allow_skipped: bool = False) -> bool:
     return os.environ.get("ONECODE_VERIFIER_ALLOW_SKIPPED", "").strip().lower() in {"1", "true", "yes", "on"}
 
 
-def _is_compileall_command(command: Sequence[str]) -> bool:
-    if not command or not _python_executable_allowed(command[0]):
-        return False
-    args = list(command[1:])
-    while args and args[0] in {"-B", "-u", "-P", "-I"}:
-        args.pop(0)
-    return len(args) >= 2 and args[:2] == ["-m", "compileall"]
+def is_compileall_command(command: Sequence[str]) -> bool:
+    from onecode.kernel.verifier_classification import is_compileall_command as _check
+
+    return _check(command, _python_executable_allowed)
+
+
+_is_compileall_command = is_compileall_command
+
+
+def is_non_certifying_verifier_result(verifier: dict[str, Any]) -> bool:
+    from onecode.kernel.verifier_classification import is_non_certifying_verifier_result as _check
+
+    return _check(verifier, _python_executable_allowed)
 
 
 def _completed_verifier_verdict(
@@ -1541,7 +1565,7 @@ def _build_container_verifier_cmd(
         )
         container_verifier = "/verifier/verifier.py"
 
-    for name in (".git", ".github", ".onecode", "tests"):
+    for name in (".git", ".github", ".onecode", "tests", "test", "__tests__"):
         source = ws_resolved / name
         if source.is_dir():
             mounts.extend(

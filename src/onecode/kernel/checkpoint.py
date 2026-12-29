@@ -343,6 +343,9 @@ def global_wal_entry(context: OneCodeContext, result: dict[str, Any]) -> dict[st
 
 
 def global_wal_preset_test_entries(result: dict[str, Any]) -> list[dict[str, str]]:
+    from onecode.kernel.preset_tests import _POLYGLOT_TEST_SUFFIXES
+    from onecode.kernel.symbol_locator import is_any_test_path
+
     hashes = result.get("preset_test_hashes")
     if not isinstance(hashes, dict):
         return []
@@ -351,7 +354,13 @@ def global_wal_preset_test_entries(result: dict[str, Any]) -> list[dict[str, str
         if not isinstance(raw_path, str) or not isinstance(digest, str):
             continue
         posix_path = strip_relative_prefix(raw_path.replace("\\", "/"))
-        if not posix_path.startswith("tests/") or not posix_path.endswith(".py"):
+        if not posix_path or posix_path.startswith(("/", ".")) or ".." in posix_path.split("/"):
+            continue
+        folded = posix_path.casefold()
+        if not folded.endswith(_POLYGLOT_TEST_SUFFIXES):
+            continue
+        under_test_root = posix_path.startswith(("tests/", "test/", "__tests__/")) and is_any_test_path(posix_path)
+        if not (under_test_root or folded.endswith("_test.go")):
             continue
         normalized.append((posix_path, digest))
     return [{"p": path, "s": digest} for path, digest in sorted(normalized)]

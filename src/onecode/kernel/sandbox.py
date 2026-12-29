@@ -81,7 +81,7 @@ def _sandbox_runtime_env_pairs(config: SandboxConfig) -> list[str]:
         f"PYTHON_CPU_COUNT={cpu_n}",
     ]
     if is_rust:
-        pairs.append("CARGO_HOME=/tmp/cargo-build/cargo")
+        pairs.append("CARGO_TARGET_DIR=/tmp/cargo-build/target")
     if (config.workspace / "go.mod").is_file():
         pairs.extend(["GOTMPDIR=/tmp/go-build", "GOCACHE=/tmp/go-build/cache"])
     return pairs

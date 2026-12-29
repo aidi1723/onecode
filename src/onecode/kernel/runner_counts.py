@@ -64,13 +64,17 @@ def _parse_mocha_counts(text: str, exit_code: int) -> tuple[int, int] | None:
     return passing, total
 
 
-_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
-_GO_PKG_FOOTER_RE = re.compile(r"^(?:ok|FAIL|\?)\s+\S+", re.MULTILINE)
+_ANSI_ESCAPE_RE = re.compile(r"\x1b(?:\][^\x07\x1b]*(?:\x07|\x1b\\)|\[[0-?]*[ -/]*[@-~])")
+_GO_PKG_FOOTER_RE = re.compile(
+    r"^(?:PASS\s*\n(?:coverage:[^\n]*\n)?ok|FAIL\s*\n(?:coverage:[^\n]*\n)?FAIL)\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))(?:\s+coverage:[^\n]*)?$"
+    r"|^\?\s+\S+\s+\[no test files\]$",
+    re.MULTILINE,
+)
 _GO_ROW_RE = re.compile(r"^--- (PASS|FAIL|SKIP): ([^\s]+)", re.MULTILINE)
 
 
 def _strip_ansi(value: str) -> str:
-    return _ANSI_ESCAPE_RE.sub("", value) if "\x1b[" in value else value
+    return _ANSI_ESCAPE_RE.sub("", value) if "\x1b" in value else value
 
 
 def _parse_go_verbose_counts(text: str, exit_code: int) -> tuple[int, int] | None:
@@ -111,7 +115,11 @@ def _parse_go_verbose_counts(text: str, exit_code: int) -> tuple[int, int] | Non
                     return None
                 seen_in_pkg[key] = status.lower()
             cases.update(seen_in_pkg)
-    if exit_code == 0 and re.search(r"^FAIL(?:\s|$)", text, re.MULTILINE):
+    if exit_code == 0 and re.search(
+        r"^FAIL\s*\n(?:coverage:[^\n]*\n)?FAIL\s+\S+\s+(?:\d+(?:\.\d+)?s|\(cached\))\b",
+        text,
+        re.MULTILINE,
+    ):
         return None
     if not cases:
         return None

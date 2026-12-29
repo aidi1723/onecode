@@ -313,14 +313,6 @@ def native_completed_verdict(command: Sequence[str], code: int, stdout: str, std
     from onecode.kernel.verifier import verifier_allows_skipped
 
     effective_allow_skipped = verifier_allows_skipped(allow_skipped)
-    go_json = parsed[0] == 'go' and _is_go_test_json_stream(stdout)
-    clean_stderr = _strip_ansi(stderr)
-    clean_text = clean_stderr if go_json else _strip_ansi(stdout + '\n' + stderr)
-    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|aborted|interrupted)', clean_text):
-        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
-    if not go_json and re.search(r'(?m)^\s*(?:FAIL:|FAILED(?:\s|:|$)|ERROR:|FAIL\s+)', clean_text):
-        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
-
     if parsed[0] == 'pytest':
         from onecode.kernel.native_pytest import pytest_completion_details
 
@@ -337,6 +329,14 @@ def native_completed_verdict(command: Sequence[str], code: int, stdout: str, std
         if passed != selected:
             return 'failed', 'verifier_incomplete_tests', 'command_failed'
         return 'passed', None, None
+
+    go_json = parsed[0] == 'go' and _is_go_test_json_stream(stdout)
+    clean_stderr = _strip_ansi(stderr)
+    clean_text = clean_stderr if go_json else _strip_ansi(stdout + '\n' + stderr)
+    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|aborted|interrupted)', clean_text):
+        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+    if parsed[0] == 'node' and re.search(r'(?m)^\s*(?:FAIL:|FAILED(?:\s|:|$)|ERROR:|FAIL\s+)', clean_text):
+        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
 
     counts = _parse_test_assertion_counts(tuple(command), stdout, stderr, code)
     if counts is None or counts[1] == 0:

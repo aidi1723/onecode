@@ -33,6 +33,7 @@ from onecode.kernel.terminal_governance_hook import (
 )
 from onecode.kernel.terminal_observations import is_governance_enabled
 from onecode.kernel.terminal_verification import format_failure_output
+from onecode.kernel.verifier import is_non_certifying_verifier_result
 from onecode.kernel.workspace_snapshot import WorkspaceSnapshot
 from onecode.kernel.verifier import VerifierSpec
 from onecode.kernel.model_budget import ModelRuntimeBudget, model_budget_scope
@@ -405,8 +406,18 @@ def _assemble_phased_result(
         "phase2_turns": len(p2_steps),
         "effort_metrics": phased_effort_metrics(
             combined_steps, phase1_turns=phase1_step_count,
-            verified_finish=bool(phase2_result.get("verifier_receipt") and phase2_result.get("verifier_passed")
-                                 and phase2_result.get("status") == "completed"),
+            verified_finish=bool(
+                phase2_result.get("verifier_receipt")
+                and phase2_result.get("verifier_passed")
+                and phase2_result.get("status") == "completed"
+                and not (
+                    phase2_result.get("verifier_results")
+                    and all(
+                        isinstance(item, dict) and is_non_certifying_verifier_result(item)
+                        for item in phase2_result["verifier_results"]
+                    )
+                )
+            ),
         ),
         "phase1_summary": plan_summary,
         "phase1_status": phase1_result.get("status"),

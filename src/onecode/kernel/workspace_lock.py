@@ -37,24 +37,38 @@ def default_workspace_lock_timeout() -> float | None:
     return value
 
 
+def _canonical_entry_spelling(path: Path) -> Path:
+    parts = path.parts
+    if not parts:
+        return path
+    current = Path(parts[0])
+    for segment in parts[1:]:
+        candidate = current / segment
+        resolved_name = segment
+        try:
+            target_stat = os.stat(candidate)
+            with os.scandir(current) as iterator:
+                for entry in iterator:
+                    if entry.name == segment:
+                        resolved_name = entry.name
+                        break
+                    if entry.name.casefold() == segment.casefold():
+                        try:
+                            entry_stat = entry.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if entry_stat.st_dev == target_stat.st_dev and entry_stat.st_ino == target_stat.st_ino:
+                            resolved_name = entry.name
+                            break
+        except OSError:
+            pass
+        current = current / resolved_name
+    return current
+
+
 def _canonical_workspace_key(workspace: Path) -> str:
     resolved = workspace.resolve()
-    try:
-        st = os.stat(resolved)
-        return f"dev={st.st_dev}:ino={st.st_ino}"
-    except FileNotFoundError:
-        current = resolved
-        while current.parent != current:
-            current = current.parent
-            try:
-                st = os.stat(current)
-                rel = resolved.relative_to(current).as_posix()
-                return f"dev={st.st_dev}:ino={st.st_ino}:{os.path.normcase(rel)}"
-            except OSError:
-                continue
-    except OSError:
-        pass
-    return os.path.normcase(str(resolved))
+    return os.path.normcase(str(_canonical_entry_spelling(resolved)))
 
 
 def _lock_path_for(key: str) -> Path:

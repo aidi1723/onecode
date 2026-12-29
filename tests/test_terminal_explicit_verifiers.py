@@ -120,7 +120,10 @@ class TerminalExplicitVerifierTests(unittest.TestCase):
             verifier_specs=(VerifierSpec('compile', [sys.executable, '-m', 'compileall', 'src', 'tests'], '.', 4000),),
             sandbox_config=SandboxConfig(self.root))
         self.assertEqual(session.execute_action(TerminalAction('finish')).status, 'ok')
-        self.assertTrue(session.target_verification_passed())
+        assert session._explicit_verifiers is not None
+        self.assertTrue(session._explicit_verifiers.current())
+        self.assertIsNone(session._explicit_verifiers.receipt())
+        self.assertFalse(session.target_verification_passed())
 
     def test_duplicate_ids_rejected_before_session_can_execute(self):
         with self.assertRaisesRegex(ValueError, 'duplicate'):

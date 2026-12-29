@@ -7,7 +7,7 @@ from typing import Any, Callable, Sequence
 
 from onecode.kernel.sandbox import SandboxConfig
 from onecode.kernel.terminal_verification import format_failure_output
-from onecode.kernel.verifier import VerifierSpec, run_verifier
+from onecode.kernel.verifier import VerifierSpec, is_non_certifying_verifier_result, run_verifier
 from onecode.kernel.verifier_targets import normalize_verifier_specs
 
 
@@ -149,6 +149,9 @@ class ExplicitVerifierGate:
             f"{result['id']}: reason={result.get('reason')}; exit_code={result.get('exit_code')}\n"
             + format_failure_output(result.get('stdout_tail', ''), result.get('stderr_tail', ''), 1800)
             for result in failed)
+
+    def is_certifying_pass(self) -> bool:
+        return self.current() and any(not is_non_certifying_verifier_result(item) for item in self.results)
 
     def receipt(self) -> dict[str, Any] | None:
         from onecode.kernel.verifier_receipts import issue_verifier_receipt

@@ -527,8 +527,18 @@ def append_bounded_log(
         raise ValueError("max_bytes must be a positive integer")
     path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
     path.parent.chmod(0o700)
-    existing = path.read_text(encoding="utf-8") if path.is_file() else ""
-    encoded = (existing + redact_runtime_text(text)).encode("utf-8")
+    chunk = redact_runtime_text(text).encode("utf-8")
+    current_size = path.stat().st_size if path.is_file() else 0
+    if current_size + len(chunk) <= max_bytes:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, chunk)
+        finally:
+            os.close(fd)
+        return
+    existing = path.read_bytes() if path.is_file() else b""
+    encoded = existing + chunk
     if len(encoded) > max_bytes:
         encoded = encoded[-max_bytes:]
         while encoded and encoded[0] & 0b1100_0000 == 0b1000_0000:

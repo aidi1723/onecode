@@ -928,11 +928,15 @@ def handle_onecode_doctor() -> tuple[dict[str, Any], int]:
 
 def handle_onecode_audit_self(params: dict[str, Any] | None = None) -> tuple[dict[str, Any], int]:
     workspace = Path.cwd()
-    if isinstance(params, dict) and isinstance(params.get("workspace"), str) and params["workspace"].strip():
-        try:
-            workspace = _bound("workspace_from_value")(params["workspace"])
-        except ValueError as exc:
-            return error_payload("invalid_workspace", str(exc)), 400
+    if isinstance(params, dict) and "workspace" in params and params["workspace"] is not None:
+        raw_workspace = params["workspace"]
+        if not isinstance(raw_workspace, str):
+            return error_payload("invalid_workspace", "workspace must be a string"), 400
+        if raw_workspace.strip():
+            try:
+                workspace = _bound("workspace_from_value")(raw_workspace)
+            except ValueError as exc:
+                return error_payload("invalid_workspace", str(exc)), 400
     return _bound("audit_self")(workspace, _bound("run_doctor"), run_unittest=False), 200
 
 

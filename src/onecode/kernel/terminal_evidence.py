@@ -270,7 +270,7 @@ def _path_digest(workspace: Path, rel: str) -> str | None:
 
 def _target_verification_passed(session: Any) -> bool:
     if session._explicit_verifiers is not None:
-        return bool(session._explicit_verifiers.current() and not session.test_integrity_broken
+        return bool(session._explicit_verifiers.is_certifying_pass() and not session.test_integrity_broken
                     and not session.test_mutation_attempted and not session._test_file_tamper_reason())
     if session._target_verification is None:
         return False

@@ -10,6 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.deployment_boundary import command_sandbox_mode
@@ -1061,12 +1062,20 @@ def _sensitive_environment_values() -> tuple[str, ...]:
     }
 
     def _add_secret(candidate: Any) -> None:
-        if (
-            isinstance(candidate, str)
-            and len(candidate) >= 4
-            and candidate.strip().lower() not in _NON_SECRET_ENV_VALUES
-        ):
-            values.add(candidate)
+        if not isinstance(candidate, str):
+            return
+        cleaned = candidate.strip()
+        if len(cleaned) >= 4 and cleaned.lower() not in _NON_SECRET_ENV_VALUES:
+            values.add(cleaned)
+
+    def _add_endpoint_secrets(candidate: Any) -> None:
+        if not isinstance(candidate, str) or "://" not in candidate:
+            return
+        try:
+            parts = urlsplit(candidate.strip())
+        except ValueError:
+            return
+        _add_secret(parts.password)
 
     raw_fb_env = os.environ.get("ONECODE_FALLBACK_ENDPOINTS", "").strip()
     if raw_fb_env:
@@ -1078,16 +1087,19 @@ def _sensitive_environment_values() -> tuple[str, ...]:
             for entry in parsed_fb:
                 if isinstance(entry, dict):
                     _add_secret(entry.get("api_key"))
+                    _add_endpoint_secrets(entry.get("endpoint") or entry.get("base_url") or entry.get("url"))
     try:
         from onecode.kernel.model_config import read_model_config
 
         stored = read_model_config(include_secret=True)
         _add_secret(stored.get("api_key"))
+        _add_endpoint_secrets(stored.get("endpoint") or stored.get("base_url") or stored.get("url"))
         raw_fallbacks = stored.get("fallback_endpoints")
         if isinstance(raw_fallbacks, list):
             for entry in raw_fallbacks:
                 if isinstance(entry, dict):
                     _add_secret(entry.get("api_key"))
+                    _add_endpoint_secrets(entry.get("endpoint") or entry.get("base_url") or entry.get("url"))
     except (OSError, ValueError, json.JSONDecodeError):
         pass
     return tuple(sorted(values, key=len, reverse=True))

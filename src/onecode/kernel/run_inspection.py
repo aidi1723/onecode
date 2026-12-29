@@ -37,6 +37,7 @@ from onecode.kernel.core_state_policy import delivery_decision
 from onecode.kernel.state_evidence import execution_profile
 from onecode.kernel.state_records import public_state_record
 from onecode.kernel.trace import TraceEvent, trace_evidence_metrics, write_trace_event
+from onecode.kernel.verifier import is_non_certifying_verifier_result
 from onecode.kernel.wal import (
     decode_balance_mutation_tuple,
     global_wal_evidence_metrics,
@@ -45,16 +46,7 @@ from onecode.kernel.wal import (
 )
 
 
-def _is_non_certifying_verifier_result(verifier: dict) -> bool:
-    """Syntax-only checks can block delivery on failure, never certify it."""
-    if verifier.get("evidence_origin") == "syntax_check_only":
-        return True
-    if verifier.get("id") == "python-compileall":
-        return True
-    command = verifier.get("command")
-    if isinstance(command, list):
-        return any(command[i : i + 2] == ["-m", "compileall"] for i in range(1, len(command) - 1))
-    return False
+_is_non_certifying_verifier_result = is_non_certifying_verifier_result
 
 
 def verification_state(ledger: dict) -> bool | None:
