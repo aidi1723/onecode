@@ -189,7 +189,8 @@ class V198CrossValidationClosureTests(unittest.TestCase):
 
     # NEW-P2-6: PYTEST_GUARD rejects symlink dirs and --rootdir / -c overrides when checking tests-only scoping.
     def test_new_p2_6_pytest_guard_symlink_and_rootdir_checks(self) -> None:
-        self.assertIn("os.path.islink", PYTEST_GUARD)
+        self.assertIn("os.path.islink(os.path.join(dirpath, d))", PYTEST_GUARD)
+        self.assertIn("os.path.islink(os.path.join(dirpath, f))", PYTEST_GUARD)
         self.assertIn("'--rootdir'", PYTEST_GUARD)
         self.assertIn("'-c='", PYTEST_GUARD)
 

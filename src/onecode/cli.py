@@ -364,7 +364,12 @@ def build_parser(*, include_experimental: bool = False, prog: str = "onecode") -
     register_approvals_commands(subparsers)
     register_release_commands(subparsers)
 
-    subparsers.add_parser("audit-self")
+    audit_self_parser = subparsers.add_parser("audit-self")
+    audit_self_parser.add_argument(
+        "--no-unittest",
+        action="store_true",
+        help="Skip the unittest suite for a fast self-audit",
+    )
 
     benchmark_parser = subparsers.add_parser("benchmark")
     benchmark_parser.add_argument("--tasks-dir", default="benchmarks/tasks")
@@ -622,7 +627,7 @@ def dispatch_service_command(args: Any, parser: argparse.ArgumentParser) -> int 
     if args.subcommand == "audit-self":
         from onecode.kernel.diagnostics import run_doctor
 
-        result = audit_self(Path.cwd(), run_doctor)
+        result = audit_self(Path.cwd(), run_doctor, run_unittest=not bool(args.no_unittest))
         print(json.dumps(result, ensure_ascii=False, sort_keys=True))
         return 0 if result["status"] == "ok" else 1
 

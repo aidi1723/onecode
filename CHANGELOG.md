@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.9.9] - 2026-12-29
+
+### Fixed & Added
+- **Dangling Symlink Check in `PYTEST_GUARD` (`native_pytest.py`)**:
+  - Checked `os.path.islink()` on `filenames` as well as `dirnames` inside `_has_outside_conftest()` so dangling cross-mount directory symlinks and symlinked `conftest.py` files fail closed (disabling implicit `tests/` `--confcutdir` scoping).
+- **Fast CLI Self-Audit Flag (`cli.py`)**:
+  - Added `--no-unittest` to `onecode audit-self` to skip the full `unittest` suite during quick local checks (matching the existing HTTP `POST /v1/onecode/audit-self` behavior).
+- **Tests**: Added `test_cli_audit_self_no_unittest_skips_unittest_check` in `tests/test_self_audit_cli.py`; extended `test_new_p2_6_pytest_guard_symlink_and_rootdir_checks` in `tests/test_v198_cross_validation_closure.py`.
+
 ## [1.9.8] - 2026-12-29
 
 ### Fixed & Hardened

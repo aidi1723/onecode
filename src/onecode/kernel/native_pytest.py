@@ -65,6 +65,8 @@ def _has_outside_conftest():
                 return True
             kept.append(d)
         dirnames[:] = kept
+        if any(os.path.islink(os.path.join(dirpath, f)) for f in filenames):
+            return True
         if 'conftest.py' in filenames:
             try:
                 resolved = (Path(dirpath) / 'conftest.py').resolve()

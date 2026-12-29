@@ -56,6 +56,23 @@ class SelfAuditCliTests(unittest.TestCase):
         self.assertEqual(result["transition_action"], "halt")
         self.assertEqual(result["dispatch_decision"], "stop")
 
+    def test_cli_audit_self_no_unittest_skips_unittest_check(self):
+        env = os.environ.copy()
+        env["PYTHONPATH"] = "src"
+        completed = subprocess.run(
+            [sys.executable, "-m", "onecode.cli", "audit-self", "--no-unittest"],
+            env=env,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        result = json.loads(completed.stdout)
+        self.assertEqual(result["status"], "ok")
+        check_names = [check["name"] for check in result["checks"]]
+        self.assertIn("cli_entrypoint", check_names)
+        self.assertIn("doctor", check_names)
+        self.assertNotIn("unittest", check_names)
+
 
 if __name__ == "__main__":
     unittest.main()
