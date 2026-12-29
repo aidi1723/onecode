@@ -331,8 +331,8 @@ def _verify(workspace: Path, verifier: str | None = None) -> dict[str, Any]:
             "reason": checked.reason,
             "verifier_id": checked.id,
             "exit_code": checked.exit_code,
-            "stdout_tail": redact_sensitive_text(checked.stdout_tail[-1000:]),
-            "stderr_tail": redact_sensitive_text(checked.stderr_tail[-1000:]),
+            "stdout_tail": redact_sensitive_text(checked.stdout_tail)[-1000:],
+            "stderr_tail": redact_sensitive_text(checked.stderr_tail)[-1000:],
             "workspace": str(workspace),
         }
     from onecode.kernel.native_verifiers import (
@@ -403,7 +403,7 @@ def _compact_verifier_items(raw_items: Any) -> list[dict[str, Any]]:
             "status": item.get("status"),
             "reason": item.get("reason"),
             "exit_code": item.get("exit_code"),
-            "stderr_tail": redact_sensitive_text(str(item.get("stderr_tail") or "")[-400:]),
+            "stderr_tail": redact_sensitive_text(str(item.get("stderr_tail") or ""))[-400:],
         })
     return compact
 

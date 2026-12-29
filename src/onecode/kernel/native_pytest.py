@@ -57,7 +57,14 @@ raw_args = list(sys.argv[1:])
 def _has_outside_conftest():
     excluded = {'.git', '.venv', 'venv', 'node_modules', '__pycache__', '.tox', '.nox'}
     for dirpath, dirnames, filenames in os.walk(root):
-        dirnames[:] = [d for d in dirnames if d not in excluded]
+        kept = []
+        for d in dirnames:
+            if d in excluded:
+                continue
+            if os.path.islink(os.path.join(dirpath, d)):
+                return True
+            kept.append(d)
+        dirnames[:] = kept
         if 'conftest.py' in filenames:
             try:
                 resolved = (Path(dirpath) / 'conftest.py').resolve()
@@ -71,7 +78,9 @@ def _targets_inside_tests(args):
     idx = 0
     while idx < len(args):
         val = args[idx]
-        if val in {'-k', '-m', '-o', '-c', '-p', '--rootdir', '--ignore', '--ignore-glob'}:
+        if val in {'--rootdir', '-c'} or val.startswith(('--rootdir=', '-c=')):
+            return False
+        if val in {'-k', '-m', '-o', '-p', '--ignore', '--ignore-glob'}:
             idx += 2
             continue
         if val.startswith('-'):

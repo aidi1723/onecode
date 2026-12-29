@@ -1,8 +1,6 @@
 """Rust-aware lexer helpers for extracting inline `#[cfg(test)]` blocks."""
 from __future__ import annotations
 
-import re
-
 
 def rust_skip_non_code(source: str, idx: int) -> int:
     """Advance past Rust comments, raw/normal/byte strings, and char literals.
@@ -77,16 +75,70 @@ def rust_skip_non_code(source: str, idx: int) -> int:
     return idx
 
 
+def _split_top_level_commas(expr: str) -> list[str]:
+    parts: list[str] = []
+    p_depth = 0
+    seg_start = 0
+    for i, c in enumerate(expr):
+        if c == "(":
+            p_depth += 1
+        elif c == ")":
+            p_depth -= 1
+        elif c == "," and p_depth == 0:
+            parts.append(expr[seg_start:i])
+            seg_start = i + 1
+    parts.append(expr[seg_start:])
+    return parts
+
+
+def _cfg_predicate_has_test(predicate: str) -> bool:
+    if predicate == "test":
+        return True
+    if predicate.startswith("not(") and predicate.endswith(")"):
+        return False
+    for prefix in ("all(", "any("):
+        if predicate.startswith(prefix) and predicate.endswith(")"):
+            return any(_cfg_predicate_has_test(part) for part in _split_top_level_commas(predicate[len(prefix) : -1]))
+    return False
+
+
+def _strip_rust_attr_comments_and_ws(source: str, start: int, end: int) -> str:
+    parts: list[str] = []
+    pos = start
+    while pos < end:
+        ch = source[pos]
+        nxt = source[pos + 1] if pos + 1 < end else ""
+        if (ch == "/" and nxt in {"/", "*"}) or ch.isspace():
+            if ch.isspace():
+                pos += 1
+            else:
+                pos = min(rust_skip_non_code(source, pos), end)
+            continue
+        skipped = rust_skip_non_code(source, pos)
+        if skipped > pos:
+            parts.append(source[pos : min(skipped, end)])
+            pos = min(skipped, end)
+            continue
+        parts.append(ch)
+        pos += 1
+    return "".join(parts)
+
+
 def match_rust_cfg_test_attr(source: str, start: int) -> int | None:
-    """Return end index if real code at ``start`` is ``#[cfg(test)]`` or ``#[cfg(all(test, ...))]``."""
+    """Return end index if real code at ``start`` is ``#[cfg(...)]`` or ``#![cfg(...)]`` targeting ``test``."""
     length = len(source)
     if source[start] != "#":
         return None
     pos = start + 1
     while pos < length and source[pos].isspace():
         pos += 1
+    if pos < length and source[pos] == "!":
+        pos += 1
+        while pos < length and source[pos].isspace():
+            pos += 1
     if pos >= length or source[pos] != "[":
         return None
+    bracket_start = pos
     pos += 1
     depth = 1
     while pos < length and depth > 0:
@@ -99,34 +151,15 @@ def match_rust_cfg_test_attr(source: str, start: int) -> int | None:
         elif source[pos] == "]":
             depth -= 1
             if depth == 0:
-                inner = source[start + 1 : pos + 1].strip()
                 break
         pos += 1
     else:
         return None
-    compact = re.sub(r"\s+", "", inner)
-    if not (compact.startswith("[cfg(") and compact.endswith(")]")):
+    compact = _strip_rust_attr_comments_and_ws(source, bracket_start + 1, pos)
+    if not (compact.startswith("cfg(") and compact.endswith(")")):
         return None
-    predicate = compact[len("[cfg(") : -len(")]")]
-    if predicate == "test":
-        return pos + 1
-    if predicate.startswith("all(") and predicate.endswith(")"):
-        args = predicate[len("all(") : -1]
-        parts: list[str] = []
-        p_depth = 0
-        seg_start = 0
-        for i, c in enumerate(args):
-            if c == "(":
-                p_depth += 1
-            elif c == ")":
-                p_depth -= 1
-            elif c == "," and p_depth == 0:
-                parts.append(args[seg_start:i])
-                seg_start = i + 1
-        parts.append(args[seg_start:])
-        if "test" in parts:
-            return pos + 1
-    return None
+    predicate = compact[len("cfg(") : -1]
+    return pos + 1 if _cfg_predicate_has_test(predicate) else None
 
 
 def rust_cfg_test_blocks(source: str) -> list[str]:

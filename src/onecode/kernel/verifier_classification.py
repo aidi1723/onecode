@@ -18,8 +18,9 @@ def is_compileall_command(
             return bool(args) and args[0] == "compileall"
         if opt.startswith("-m"):
             return opt[2:] == "compileall"
-        if opt in {"-W", "-X"} and args:
-            args.pop(0)
+        if opt.startswith(("-W", "-X")):
+            if opt in {"-W", "-X"} and args:
+                args.pop(0)
             continue
         if opt == "-c":
             return False

@@ -109,7 +109,7 @@ def _validate_wal_entry_line(line: str, previous_hash: str | None, path: Path) -
     if value.get("prev") != previous_hash:
         raise ValueError("global_wal_chain_prev_mismatch")
     expected_hash = wal_entry_hash(value)
-    if not hmac.compare_digest(value["hash"], expected_hash):
+    if not hmac.compare_digest(value["hash"].encode("utf-8"), expected_hash.encode("utf-8")):
         raise ValueError("global_wal_chain_hash_mismatch")
     return {**value, "_wal_path": str(path.resolve())}, expected_hash
 

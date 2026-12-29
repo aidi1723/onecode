@@ -349,8 +349,14 @@ class OneCodeRequestHandler(BaseHTTPRequestHandler):
                 return
             transfer_encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
             raw_len_header = self.headers.get("Content-Length")
-            if "chunked" in transfer_encoding and raw_len_header is None:
-                self._send_json(error_payload("length_required", "Content-Length header is required"), status_code=411)
+            if "chunked" in transfer_encoding:
+                if raw_len_header is not None:
+                    self._send_json(
+                        error_payload("invalid_request", "cannot combine Transfer-Encoding: chunked with Content-Length"),
+                        status_code=400,
+                    )
+                else:
+                    self._send_json(error_payload("length_required", "Content-Length header is required"), status_code=411)
                 return
             if raw_len_header is not None:
                 try:

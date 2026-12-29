@@ -256,9 +256,12 @@ class PathGuard:
     @classmethod
     def _is_allowed_sandbox_scratch(cls, part: str, start: int, resolved: Path) -> bool:
         prefix = part[:start]
-        if not any(prefix.endswith(env_key) for env_key in cls._SANDBOX_SCRATCH_ENV_PREFIXES):
-            return False
-        return any(resolved == base or base in resolved.parents for base in cls._SANDBOX_SCRATCH_ROOTS)
+        for env_key in cls._SANDBOX_SCRATCH_ENV_PREFIXES:
+            if prefix.endswith(env_key):
+                boundary = len(prefix) - len(env_key)
+                if boundary == 0 or not (prefix[boundary - 1].isalnum() or prefix[boundary - 1] == "_"):
+                    return any(resolved == base or base in resolved.parents for base in cls._SANDBOX_SCRATCH_ROOTS)
+        return False
 
     HOST_DENIED_ROOTS = (
         "/etc",

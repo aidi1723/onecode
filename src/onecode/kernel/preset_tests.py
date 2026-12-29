@@ -55,6 +55,8 @@ _POLYGLOT_TEST_SUFFIXES = (
 
 
 def preset_test_hashes(workspace_root: Path) -> dict[str, str]:
+    import os
+
     hashes: dict[str, str] = {}
     for root_name in ("tests", "test", "__tests__"):
         tests_dir = workspace_root / root_name
@@ -67,6 +69,17 @@ def preset_test_hashes(workspace_root: Path) -> dict[str, str]:
                 continue
             rel = file_path.relative_to(workspace_root).as_posix()
             hashes[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()
+    if (workspace_root / "go.mod").is_file():
+        pruned = {".git", ".venv", "venv", "node_modules", "__pycache__", ".onecode", "vendor", ".cargo", "dist", "build"}
+        for dirpath, dirnames, filenames in os.walk(workspace_root):
+            dirnames[:] = sorted(d for d in dirnames if d not in pruned)
+            for fname in sorted(filenames):
+                if not fname.casefold().endswith("_test.go"):
+                    continue
+                fpath = Path(dirpath) / fname
+                rel = fpath.relative_to(workspace_root).as_posix()
+                if rel not in hashes and fpath.is_file():
+                    hashes[rel] = hashlib.sha256(fpath.read_bytes()).hexdigest()
     return hashes
 
 

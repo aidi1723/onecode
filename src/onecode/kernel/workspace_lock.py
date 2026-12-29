@@ -68,7 +68,10 @@ def _canonical_entry_spelling(path: Path) -> Path:
 
 def _canonical_workspace_key(workspace: Path) -> str:
     resolved = workspace.resolve()
-    return os.path.normcase(str(_canonical_entry_spelling(resolved)))
+    canonical = str(_canonical_entry_spelling(resolved))
+    if os.name == "posix" and __import__("sys").platform == "darwin":
+        return canonical.casefold()
+    return os.path.normcase(canonical)
 
 
 def _lock_path_for(key: str) -> Path:

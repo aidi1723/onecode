@@ -333,10 +333,13 @@ def native_completed_verdict(command: Sequence[str], code: int, stdout: str, std
     go_json = parsed[0] == 'go' and _is_go_test_json_stream(stdout)
     clean_stderr = _strip_ansi(stderr)
     clean_text = clean_stderr if go_json else _strip_ansi(stdout + '\n' + stderr)
-    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|aborted|interrupted)', clean_text):
+    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable)', clean_text):
         return 'failed', 'verifier_empty_or_aborted', 'command_failed'
-    if parsed[0] == 'node' and re.search(r'(?m)^\s*(?:FAIL:|FAILED(?:\s|:|$)|ERROR:|FAIL\s+)', clean_text):
-        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+    if parsed[0] == 'node':
+        if re.search(r'(?im)(?:aborted|interrupted)', clean_text):
+            return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+        if re.search(r'(?m)^\s*(?:FAIL:|FAILED(?:\s|:|$)|ERROR:|FAIL\s+)', clean_text):
+            return 'failed', 'verifier_empty_or_aborted', 'command_failed'
 
     counts = _parse_test_assertion_counts(tuple(command), stdout, stderr, code)
     if counts is None or counts[1] == 0:

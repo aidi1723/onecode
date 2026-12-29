@@ -43,6 +43,13 @@ class StripAuthRedirectHandler(urllib.request.HTTPRedirectHandler):
             new_url=new_req.full_url,
         ):
             for key in list(new_req.headers.keys()):
-                if key.lower() in ("authorization", "api-key", "x-api-key"):
+                if key.lower() in (
+                    "authorization",
+                    "proxy-authorization",
+                    "api-key",
+                    "x-api-key",
+                    "x-auth-token",
+                    "cookie",
+                ):
                     del new_req.headers[key]
         return new_req

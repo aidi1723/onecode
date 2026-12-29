@@ -250,8 +250,7 @@ class _SealedResult(unittest.TextTestResult):
                 # Runtime mutation of __unittest_skip__ bypasses SkipTest raising.
                 _external_skips.append(test.id())
                 return super().addSkip(test, reason)
-            tests_dir = root / "tests"
-            tests_resolved = tests_dir.resolve() if tests_dir.is_dir() else root
+            test_roots = [(root / d).resolve() for d in ("tests", "test") if (root / d).is_dir()]
             unittest_dir = Path(unittest.__file__).resolve().parent
             saw_external = False
             while tb is not None:
@@ -259,7 +258,11 @@ class _SealedResult(unittest.TextTestResult):
                 try:
                     resolved = Path(code_file).resolve()
                     inside_root = resolved.is_relative_to(root)
-                    inside_tests = resolved.is_relative_to(tests_resolved)
+                    if test_roots:
+                        inside_tests = any(resolved.is_relative_to(tr) for tr in test_roots)
+                    else:
+                        base_name = resolved.name.lower()
+                        inside_tests = (base_name.startswith("test_") and base_name.endswith(".py")) or base_name.endswith("_test.py")
                     inside_stdlib = resolved.is_relative_to(unittest_dir)
                     if inside_root and not inside_tests and not inside_stdlib:
                         saw_external = True

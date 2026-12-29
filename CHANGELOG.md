@@ -1,5 +1,26 @@
 # Changelog
 
+## [1.9.8] - 2026-12-29
+
+### Fixed & Hardened
+- **WAL Non-ASCII Hash Safety (`wal.py`)**:
+  - Compared UTF-8 encoded bytes in `hmac.compare_digest()` inside `_validate_wal_entry_line()` so malformed non-ASCII `hash` values raise `ValueError("global_wal_chain_hash_mismatch")` instead of uncaught `TypeError` (restoring `inspect_global_wal_tail_corruption()` resilience).
+- **Verifier Guard, Rust Lexer & Classification Edge Cases (`verifier.py`, `rust_test_lexer.py`, `verifier_classification.py`, `native_verifiers.py`, `native_pytest.py`, `preset_tests.py`)**:
+  - Updated `UNITTEST_GUARD` to recognize both `tests/` and `test/` roots (and fall back to `test_*.py`/`*_test.py` filenames rather than the entire workspace root when neither directory exists).
+  - Extended `rust_test_lexer.py` to match inner `#![cfg(...)]` attributes, strip comments inside attribute brackets before predicate evaluation, and recursively handle `all(...)` / `any(...)` while rejecting `not(test)`.
+  - Fixed `is_compileall_command()` so attached `-W...` / `-X...` options containing `m` (such as `-Ximporttime` or `-Wignore::UserWarning:mymod`) are skipped instead of parsed as short-option clusters.
+  - Restricted `aborted`/`interrupted` text failure overrides in `native_completed_verdict()` so valid passing `npm`/`cargo`/`go` structured counts (e.g., Vitest tests logging `request aborted`) pass cleanly while `node --test` remains strictly checked.
+  - Hardened `PYTEST_GUARD` `_has_outside_conftest()` to fail closed on symlinked directories and disable implicit `tests/` scoping when `--rootdir` or `-c` is supplied.
+  - Extended `preset_test_hashes()` to cover `*_test.go` files across Go module package directories when `go.mod` is present.
+- **Secret Redaction, Path Guard, HTTP, Lock, Log & Redirect Hardening (`mcp_server.py`, `execution_tools.py`, `path_guard.py`, `web/api.py`, `workspace_lock.py`, `shell_launcher.py`, `http_safety.py`)**:
+  - Reordered MCP verifier output helpers to apply `redact_sensitive_text()` *before* slicing `[-1000:]` / `[-400:]`, preventing half-truncated secret leakage across tail boundaries; added `unquote()` password extraction for endpoint URLs.
+  - Added variable-name boundary checks to `PathGuard._is_allowed_sandbox_scratch()` so `MY_TMPDIR=/tmp/go-build/x` cannot masquerade as `TMPDIR=`.
+  - Rejected `POST /v1/onecode/audit-self` requests combining `Transfer-Encoding: chunked` with `Content-Length` (`400`).
+  - Applied `.casefold()` on macOS in `_canonical_workspace_key()` so pre- and post-`mkdir()` case variants resolve to the same lock key on case-insensitive APFS.
+  - Added `O_NOFOLLOW` and a short-write loop to `append_bounded_log()` fast path.
+  - Extended cross-origin redirect auth stripping in `http_safety.py` to include `proxy-authorization`, `x-auth-token`, and `cookie`.
+- **Tests**: Added `tests/test_v198_cross_validation_closure.py` covering all 14 cross-validation findings; updated `tests/test_version.py`.
+
 ## [1.9.7] - 2026-12-29
 
 ### Fixed & Hardened

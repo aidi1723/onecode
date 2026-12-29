@@ -530,10 +530,17 @@ def append_bounded_log(
     chunk = redact_runtime_text(text).encode("utf-8")
     current_size = path.stat().st_size if path.is_file() else 0
     if current_size + len(chunk) <= max_bytes:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags, 0o600)
         try:
             os.fchmod(fd, 0o600)
-            os.write(fd, chunk)
+            view = memoryview(chunk)
+            written = 0
+            while written < len(view):
+                wrote = os.write(fd, view[written:])
+                if wrote <= 0:
+                    raise OSError("short write while appending bounded log")
+                written += wrote
         finally:
             os.close(fd)
         return

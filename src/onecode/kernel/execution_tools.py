@@ -10,7 +10,7 @@ import subprocess
 import time
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from onecode.kernel.path_guard import PathGuard, PathGuardError
 from onecode.kernel.deployment_boundary import command_sandbox_mode
@@ -1075,7 +1075,9 @@ def _sensitive_environment_values() -> tuple[str, ...]:
             parts = urlsplit(candidate.strip())
         except ValueError:
             return
-        _add_secret(parts.password)
+        if parts.password:
+            _add_secret(parts.password)
+            _add_secret(unquote(parts.password))
 
     raw_fb_env = os.environ.get("ONECODE_FALLBACK_ENDPOINTS", "").strip()
     if raw_fb_env:
