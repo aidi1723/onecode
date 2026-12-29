@@ -130,9 +130,12 @@ def _read_record(path: Path) -> dict[str, Any] | None:
     if not isinstance(params, dict) or not isinstance(payload.get("tool_name"), str):
         return None
         
-    expected_sig = _sign_record(path.parent.parent.parent, payload["tool_name"], params, payload.get("id", ""))
-    import hmac
-    if not hmac.compare_digest(expected_sig, payload.get("signature", "")):
+    record_id = payload.get("id", "")
+    signature = payload.get("signature")
+    if not isinstance(record_id, str) or not isinstance(signature, str):
+        return None
+    expected_sig = _sign_record(path.parent.parent.parent, payload["tool_name"], params, record_id)
+    if not hmac.compare_digest(expected_sig.encode("utf-8"), signature.encode("utf-8")):
         return None
         
     return payload

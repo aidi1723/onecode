@@ -347,28 +347,12 @@ class OneCodeRequestHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(error_payload("unauthorized", "invalid OneCode API token"), status_code=401)
                 return
-            transfer_encoding = str(self.headers.get("Transfer-Encoding") or "").lower()
-            raw_len_header = self.headers.get("Content-Length")
-            if "chunked" in transfer_encoding:
-                if raw_len_header is not None:
-                    self._send_json(
-                        error_payload("invalid_request", "cannot combine Transfer-Encoding: chunked with Content-Length"),
-                        status_code=400,
-                    )
-                else:
-                    self._send_json(error_payload("length_required", "Content-Length header is required"), status_code=411)
+            content_length, header_err = _parse_audit_self_content_length(self.headers)
+            if header_err is not None:
+                err_body, err_status = header_err
+                self._send_json(err_body, status_code=err_status)
                 return
-            if raw_len_header is not None:
-                try:
-                    content_length = int(raw_len_header)
-                except ValueError:
-                    self._send_json(error_payload("invalid_content_length", "Content-Length must be a non-negative integer"), status_code=400)
-                    return
-                if content_length < 0:
-                    self._send_json(error_payload("invalid_content_length", "Content-Length must be a non-negative integer"), status_code=400)
-                    return
-            else:
-                content_length = 0
+            assert content_length is not None
             if content_length > 0:
                 body = self._read_json_or_send_error()
                 if body is None:
@@ -479,6 +463,35 @@ class OneCodeRequestHandler(BaseHTTPRequestHandler):
         payload, status = stream_chat_completion(body, write)
         if not started:
             self._send_json(payload, status_code=status)
+
+
+def _parse_audit_self_content_length(headers: Any) -> tuple[int | None, tuple[dict[str, Any], int] | None]:
+    get_all = getattr(headers, "get_all", None)
+    te_values = [
+        str(v).strip()
+        for v in (get_all("Transfer-Encoding") or [] if callable(get_all) else [headers.get("Transfer-Encoding") or ""])
+        if str(v).strip()
+    ]
+    cl_values = (
+        [str(v) for v in (get_all("Content-Length") or [])]
+        if callable(get_all)
+        else ([str(headers.get("Content-Length"))] if headers.get("Content-Length") is not None else [])
+    )
+    if len(cl_values) > 1:
+        return None, (error_payload("invalid_request_body", "duplicate content-length headers are not allowed"), 400)
+    if te_values:
+        if cl_values:
+            return None, (error_payload("invalid_request", "cannot combine Transfer-Encoding with Content-Length"), 400)
+        return None, (error_payload("length_required", "Content-Length header is required"), 411)
+    if not cl_values:
+        return 0, None
+    try:
+        content_length = int(cl_values[0])
+    except ValueError:
+        return None, (error_payload("invalid_content_length", "Content-Length must be a non-negative integer"), 400)
+    if content_length < 0:
+        return None, (error_payload("invalid_content_length", "Content-Length must be a non-negative integer"), 400)
+    return content_length, None
 
 
 def run_server(host: str = "127.0.0.1", port: int = 19080) -> None:

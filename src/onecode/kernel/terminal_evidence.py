@@ -345,20 +345,21 @@ def _record_step_write_undo(session: Any, relative_path: str) -> None:
         session._last_write_undo = {}
 
 def _undo_single_step_writes(session: Any) -> tuple[list[str], list[str]]:
+    from onecode.kernel.workspace_snapshot import _safe_write_contained_file
+
     restored: list[str] = []
     removed: list[str] = []
     for rel, raw_bytes in session._last_write_undo.items():
-        target = session.workspace / rel
         try:
             if raw_bytes is None:
+                target = PathGuard.resolve_contained(session.workspace, rel)
                 if target.is_file() or target.is_symlink():
                     target.unlink()
                     removed.append(rel)
             else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                target.write_bytes(raw_bytes)
+                _safe_write_contained_file(session.workspace, rel, raw_bytes)
                 restored.append(rel)
-        except OSError:
+        except (OSError, ValueError, PathGuardError):
             pass
     session._last_write_undo.clear()
     return sorted(restored), sorted(removed)

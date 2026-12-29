@@ -1416,7 +1416,24 @@ def _finalize_terminal_session(session: TerminalSession, res: dict[str, Any], *,
                                           and session._evidence_state['passed'] == session._evidence_state['total'])
     if session.baseline_handoff:
         res['baseline_handoff'] = dict(session.baseline_handoff)
-    if res.get('status') == 'completed' and session.verifier_specs and not verifier_passed:
+    from onecode.kernel.verifier import is_non_certifying_verifier_result
+
+    non_certifying_explicit_pass = bool(
+        session._explicit_verifiers is not None
+        and not verifier_passed
+        and session._explicit_verifiers.current()
+        and not session.test_integrity_broken
+        and not session.test_mutation_attempted
+        and not session._candidate_restore_error
+        and not session._test_file_tamper_reason()
+        and session._explicit_verifiers.results
+        and all(is_non_certifying_verifier_result(item) for item in session._explicit_verifiers.results)
+        and _goal_acceptance_passed_impl(
+            session,
+            target_passed=lambda s: bool(s._explicit_verifiers and s._explicit_verifiers.current()),
+        )
+    )
+    if res.get('status') == 'completed' and session.verifier_specs and not verifier_passed and not non_certifying_explicit_pass:
         res.update(status='halted', reason='target_verification_required')
     if session._explicit_verifiers is not None:
         receipt = session._explicit_verifiers.receipt() if verifier_passed else None

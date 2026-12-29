@@ -1,5 +1,29 @@
 # Changelog
 
+## [1.9.10] - 2026-12-29
+
+### Fixed & Hardened
+- **Container Control-Plane Preflight (`path_guard.py`)**:
+  - Updated `PathGuard.is_control_plane_path()` to normalize absolute `/workspace/...` and resolved `workspace_root` prefixes before matching root control files (keeping relative `workspace/...` paths unaffected), and passed `workspace_root` through `_detect_command_control_plane_tamper()`. Also matched attached inline interpreter flags (`-c...`, `-e...`, `--eval=...`).
+- **Explicit `compileall` Session Finalization (`terminal_loop.py`)**:
+  - Preserved non-certifying semantics (`verifier_passed=False`, no `verifier_receipt`) when only `compileall` verifiers pass on the current revision with intact integrity checks, while avoiding false `target_verification_required` halts and patch rollbacks.
+- **`unittest` `allow_skipped` Propagation (`terminal_actions.py`)**:
+  - Passed declared verifier `allow_skipped` semantics into the outer `unittest_completion_matches()` guard in `_execute_command()` so legitimate `@unittest.skip` runs no longer fail with `verifier_empty_or_aborted`.
+- **Cross-Segment WAL Recovery & Chain Continuity (`checkpoint.py`, `wal.py`, `workspace_recovery.py`)**:
+  - Preserved `previous_segment_tail` in `inspect_global_wal_tail_corruption()` when line 1 of a rotated active WAL is corrupt, resolved the latest rotated segment tail in `append_global_wal_entry()` when the active segment is empty, and compared UTF-8 bytes in `recovered_workspace_matches()`.
+- **Guarded Single-Target `pytest` Verification (`native_pytest.py`, `execution_tools.py`, `terminal_actions.py`, `terminal_verification.py`, `terminal_observations.py`)**:
+  - Wrapped single-target `pytest` commands in `TerminalSession` with `PYTEST_GUARD` and required an exact guard + token + structured completion verdict under `require_guarded_unittest=True`. Added `logical_pytest_command()` so preflight policy checks unwrap exact guard invocations, and recognized guard exit code 2 (`Trusted installed pytest runner is unavailable.`).
+- **Destructive Command Guard Gaps (`execution_scope.py`)**:
+  - Added `-c` and `--config-env` to `_GIT_GLOBAL_VALUE_FLAGS` so two-token `git --config-env a=b reset --hard` is caught, and broadened inline interpreter detection to versioned Python/PyPy (`python3.14`), attached `-c`/`-e` flags, and `nodejs`.
+- **P2/P3 Security, Resilience & Tooling Closure (`cycle_approvals.py`, `native_verifiers.py`, `web/request_body.py`, `web/api.py`, `web/chat_controls.py`, `web/api_handlers.py`, `mcp_server.py`, `benchmarks/holdout/run_holdout.py`, `scripts/swebench_adapter.py`, `terminal_evidence.py`)**:
+  - Guarded `cycle_approvals._read_record()` against non-ASCII/non-string `signature` and `id` values.
+  - Extended Cargo verifier detection to multi-crate workspaces (`crates/*/src/*.rs` and nested `tests/`).
+  - Rejected `Transfer-Encoding` + `Content-Length`, bare `Transfer-Encoding`, and duplicate `Content-Length` headers in `read_json_request_body()` and `/v1/onecode/audit-self`.
+  - Added `UnicodeDecodeError` and `(http.client.HTTPException, OSError)` retryable handling to `direct_tool_chat_completion()` and `direct_chat_completion()`.
+  - Applied `redact_sensitive_text()` before tail slicing in `_verifier_tail()` and across MCP server exception responses.
+  - Locked `handle_onecode_approval_resolve()` with `workspace_execution_lock()`, passed `sandbox_config=SandboxConfig(workspace=ws)` in `benchmarks/holdout/run_holdout.py`, unified base-commit verification across reused and fresh git directories in `scripts/swebench_adapter.py`, and switched restore/undo writes in `terminal_actions.py` and `terminal_evidence.py` to containment-checked helpers.
+- **Tests**: Added `tests/test_v1910_audit_closure.py`.
+
 ## [1.9.9] - 2026-12-29
 
 ### Fixed & Added

@@ -146,7 +146,7 @@ def recovered_workspace_matches(workspace: Path, entry: dict[str, Any]) -> bool:
         evidence = json.loads(raw)
         if not isinstance(evidence, dict) or not isinstance(evidence.get('hash'), str):
             return False
-        if not hmac.compare_digest(evidence['hash'], wal_entry_hash(evidence)):
+        if not hmac.compare_digest(evidence['hash'].encode('utf-8'), wal_entry_hash(evidence).encode('utf-8')):
             return False
         inputs = evidence.get('inputs')
         return (isinstance(inputs, dict) and evidence.get('kind') == recovery['kind']

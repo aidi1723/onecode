@@ -35,6 +35,7 @@ from onecode.kernel.model_planning import build_provider
 from onecode.kernel.model_provider import begin_model_usage, finish_model_usage
 from onecode.kernel.model_terminal import _TerminalProviderAdapter
 from onecode.kernel.path_identity import strip_relative_prefix
+from onecode.kernel.sandbox import SandboxConfig
 from onecode.kernel.terminal_loop import resolve_adaptive_turn_budget, run_terminal_session
 from onecode.kernel.verifier import VerifierSpec
 
@@ -482,6 +483,7 @@ def run_single_task_trial(
                             approval_mode="scoped_auto", auto_approved_for_eval=True,
                             on_step=record_step if archive else None,
                             verifier_spec=target_verifier,
+                            sandbox_config=SandboxConfig(workspace=ws),
                             baseline_verification=baseline_run,
                             replay_baseline=replay_baseline,
                         )

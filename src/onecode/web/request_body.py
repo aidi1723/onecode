@@ -25,8 +25,41 @@ def max_request_bytes() -> int:
     return value if value > 0 else DEFAULT_MAX_REQUEST_BYTES
 
 
+def _header_values(headers: Mapping[str, str], name: str) -> list[str]:
+    get_all = getattr(headers, "get_all", None)
+    if callable(get_all):
+        values = get_all(name)
+        if values:
+            return [str(v) for v in values]
+    target = name.lower()
+    return [str(v) for k, v in headers.items() if str(k).lower() == target]
+
+
 def read_json_request_body(headers: Mapping[str, str], rfile: BinaryIO) -> JsonRequestBody:
-    raw_length = headers.get("content-length") or headers.get("Content-Length") or "0"
+    te_values = [v.strip() for v in _header_values(headers, "transfer-encoding") if v.strip()]
+    cl_values = _header_values(headers, "content-length")
+    if len(cl_values) > 1:
+        return JsonRequestBody(
+            payload=None,
+            status_code=400,
+            error_type="invalid_request_body",
+            error_message="duplicate content-length headers are not allowed",
+        )
+    if te_values:
+        if cl_values:
+            return JsonRequestBody(
+                payload=None,
+                status_code=400,
+                error_type="invalid_request",
+                error_message="cannot combine Transfer-Encoding with Content-Length",
+            )
+        return JsonRequestBody(
+            payload=None,
+            status_code=411,
+            error_type="length_required",
+            error_message="Content-Length header is required",
+        )
+    raw_length = cl_values[0] if cl_values else "0"
     try:
         length = int(raw_length or "0")
     except ValueError:

@@ -2,6 +2,7 @@
 """HTTP handlers for the OneCode API."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import subprocess
@@ -1101,6 +1102,9 @@ def direct_chat_completion(
             except urllib.error.URLError as exc:
                 last_error = ModelProviderError(f"direct chat request failed: {redact_sensitive_text(str(exc.reason))}", retryable=True)
                 last_error.__cause__ = exc
+            except (http.client.HTTPException, OSError) as exc:
+                last_error = ModelProviderError(f"direct chat request failed: {redact_sensitive_text(str(exc))}", retryable=True)
+                last_error.__cause__ = exc
             except json.JSONDecodeError as exc:
                 raise ModelProviderError("direct chat response was not valid JSON") from exc
             except UnicodeDecodeError as exc:
@@ -1786,8 +1790,10 @@ def _verifier_tail(result: dict[str, Any]) -> str:
     raw = result.get("verifier_results")
     if not isinstance(raw, list):
         return ""
+    from onecode.kernel.execution_tools import redact_sensitive_text
+
     tails = [
-        str(item.get("stderr_tail")).strip()[-400:]
+        redact_sensitive_text(str(item.get("stderr_tail"))).strip()[-400:]
         for item in raw
         if isinstance(item, dict) and isinstance(item.get("stderr_tail"), str) and str(item.get("stderr_tail")).strip()
     ]
@@ -1877,6 +1883,7 @@ def _record_resolved_approval(workspace: Path, approval_id: str, tool_name: str,
 
 def handle_onecode_approval_resolve(approval_id: str, body: dict[str, Any]) -> tuple[dict[str, Any], int]:
     from onecode.kernel.cycle_approvals import load_pending_approvals, resume_pending_approval
+    from onecode.kernel.workspace_lock import workspace_execution_lock
 
     decision = body.get("decision")
     if decision not in {"approved", "rejected"}:
@@ -1886,22 +1893,26 @@ def handle_onecode_approval_resolve(approval_id: str, body: dict[str, Any]) -> t
     except ValueError as exc:
         return error_payload("invalid_workspace", str(exc)), 400
 
-    match = next((item for item in load_pending_approvals(workspace) if item.get("id") == approval_id), None)
-    if match is None:
-        return error_payload("approval_not_found", f"No pending approval with id: {approval_id}"), 404
+    try:
+        with workspace_execution_lock(workspace):
+            match = next((item for item in load_pending_approvals(workspace) if item.get("id") == approval_id), None)
+            if match is None:
+                return error_payload("approval_not_found", f"No pending approval with id: {approval_id}"), 404
 
-    if decision == "rejected":
-        result = resume_pending_approval(workspace, approval_id, "rejected", lambda _t, _p: None)
-        return {"status": "rejected", "approval_id": approval_id, "result": result}, 200
+            if decision == "rejected":
+                result = resume_pending_approval(workspace, approval_id, "rejected", lambda _t, _p: None)
+                return {"status": "rejected", "approval_id": approval_id, "result": result}, 200
 
-    def _execute_approval(t_name: str, t_params: dict[str, Any]) -> dict[str, Any]:
-        from onecode.kernel.execution_tools import default_tool_registry
-        tool = default_tool_registry().get(t_name)
-        if tool is not None:
-            return tool.execute(t_params, workspace)
-        return {"status": "error", "reason": f"Tool '{t_name}' not found in registry"}
+            def _execute_approval(t_name: str, t_params: dict[str, Any]) -> dict[str, Any]:
+                from onecode.kernel.execution_tools import default_tool_registry
+                tool = default_tool_registry().get(t_name)
+                if tool is not None:
+                    return tool.execute(t_params, workspace)
+                return {"status": "error", "reason": f"Tool '{t_name}' not found in registry"}
 
-    exec_result = resume_pending_approval(workspace, approval_id, "approved", _execute_approval)
+            exec_result = resume_pending_approval(workspace, approval_id, "approved", _execute_approval)
+    except TimeoutError as exc:
+        return error_payload("workspace_locked", str(exc)), 409
     res_payload = {
         "status": "approved",
         "approval_id": approval_id,

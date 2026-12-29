@@ -4,6 +4,7 @@ This observer rejects absent completion and ordinary printed summaries. It is
 not a security boundary against arbitrary Python code in the same process.
 """
 import json
+import re
 import secrets
 from typing import Sequence
 
@@ -133,6 +134,17 @@ def guarded_pytest_command(command: Sequence[str], args: list[str]) -> tuple[lis
     token = secrets.token_hex(16)
     interpreter = command[0] if command[0] not in {'pytest', 'py.test'} else 'python3'
     return [interpreter, '-I', '-c', PYTEST_GUARD, token, *args], token
+
+
+def logical_pytest_command(argv: Sequence[str] | None) -> list[str] | None:
+    if not argv or len(argv) < 5:
+        return None
+    if list(argv[1:3]) != ['-I', '-c'] or argv[3] != PYTEST_GUARD:
+        return None
+    token = str(argv[4])
+    if not re.fullmatch(r'[0-9a-f]{32}', token):
+        return None
+    return [str(argv[0]), '-m', 'pytest', *[str(arg) for arg in argv[5:]]]
 
 
 def pytest_completion_details(stdout: str, stderr: str, exit_code: int,

@@ -287,25 +287,9 @@ class PathGuard:
     )
 
     @classmethod
-    def is_control_plane_path(cls, path: Path | str) -> bool:
+    def is_control_plane_path(cls, path: Path | str, *, workspace_root: Path | None = None) -> bool:
         """Return True if path targets a protected repository control plane file or directory."""
-        if not path:
-            return False
-        normalized = str(path).strip().strip('"\'').replace("\\", "/").removeprefix("./").rstrip("/")
-        if not normalized:
-            return False
-        parts = [p.casefold() for p in normalized.split("/") if p and p != "."]
-        if not parts:
-            return False
-        if any(d in parts for d in cls.DENIED_DIRECTORIES):
-            return True
-        denied_root = {name.casefold() for name in cls.DENIED_ROOT_FILES | cls.DENIED_EXECUTABLE_ROOT_FILES}
-        shadow_names = {"unittest.py", "pytest.py", "conftest.py", "sitecustomize.py", "usercustomize.py"}
-        if parts[-1] in shadow_names:
-            return True
-        if len(parts) == 1 and (parts[0] in denied_root or parts[0].startswith(".env.")):
-            return True
-        return False
+        return _is_control_plane_path(cls, path, workspace_root=workspace_root)
 
     @classmethod
     def detect_command_control_plane_tamper(
@@ -896,12 +880,63 @@ def _split_shell_segments(cmd_str: str) -> list[str]:
     return segments
 
 
+def _is_control_plane_path(
+    cls: type[PathGuard],
+    path: Path | str,
+    *,
+    workspace_root: Path | None = None,
+) -> bool:
+    if not path:
+        return False
+    raw = str(path).strip().strip('"\'').replace("\\", "/")
+    if not raw:
+        return False
+    if raw.startswith("/"):
+        norm = posixpath.normpath(raw)
+        normalized = norm
+        if workspace_root is not None:
+            root_candidates = [workspace_root.as_posix().rstrip("/")]
+            try:
+                resolved_root = workspace_root.resolve().as_posix().rstrip("/")
+                if resolved_root not in root_candidates:
+                    root_candidates.append(resolved_root)
+            except OSError:
+                pass
+            for root_prefix in root_candidates:
+                if root_prefix and norm == root_prefix:
+                    return False
+                if root_prefix and norm.startswith(root_prefix + "/"):
+                    normalized = norm[len(root_prefix) + 1 :]
+                    break
+        if normalized.startswith("/"):
+            if normalized == "/workspace":
+                return False
+            if normalized.startswith("/workspace/"):
+                normalized = normalized[len("/workspace/") :]
+    else:
+        normalized = raw.removeprefix("./").rstrip("/")
+    normalized = normalized.removeprefix("./").rstrip("/")
+    if not normalized:
+        return False
+    parts = [p.casefold() for p in normalized.split("/") if p and p != "."]
+    if not parts:
+        return False
+    if any(d in parts for d in cls.DENIED_DIRECTORIES):
+        return True
+    denied_root = {name.casefold() for name in cls.DENIED_ROOT_FILES | cls.DENIED_EXECUTABLE_ROOT_FILES}
+    shadow_names = {"unittest.py", "pytest.py", "conftest.py", "sitecustomize.py", "usercustomize.py"}
+    if parts[-1] in shadow_names:
+        return True
+    if len(parts) == 1 and (parts[0] in denied_root or parts[0].startswith(".env.")):
+        return True
+    return False
+
+
 def _detect_command_control_plane_tamper(
     cls: type[PathGuard],
     workspace_root: Path,
     argv: Sequence[str] | None,
 ) -> str | None:
-    del workspace_root
     if not argv:
         return None
     parts = [str(p) for p in argv]
@@ -915,7 +950,7 @@ def _detect_command_control_plane_tamper(
             cmd_str,
         ):
             clean_target = (match.group(1) or match.group(2) or match.group(3)).strip()
-            if cls.is_control_plane_path(clean_target):
+            if cls.is_control_plane_path(clean_target, workspace_root=workspace_root):
                 return f"Shell redirection targets protected control plane path '{clean_target}'"
         for sub_clean in (sub.strip() for sub in re.split(r"[;&|\n]+", cmd_str) if sub.strip()):
             sub_tokens = [t.strip().strip('"\'') for t in sub_clean.split() if t.strip()]
@@ -926,11 +961,11 @@ def _detect_command_control_plane_tamper(
                 if verb == "sed" and not any(tok.startswith(("-i", "--in-place")) for tok in sub_tokens[1:]):
                     continue
                 for tok in sub_tokens[1:]:
-                    if not tok.startswith("-") and cls.is_control_plane_path(tok):
+                    if not tok.startswith("-") and cls.is_control_plane_path(tok, workspace_root=workspace_root):
                         return f"Command '{verb}' targets protected control plane path '{tok}'"
         if any(head in cmd_str for head in ("python", "node", "ruby", "perl")):
             for candidate in re.findall(r"['\"]([A-Za-z0-9_./\\-]+)['\"]", cmd_str):
-                if cls.is_control_plane_path(candidate) and re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", cmd_str):
+                if cls.is_control_plane_path(candidate, workspace_root=workspace_root) and re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", cmd_str):
                     return f"Script execution targets protected control plane path '{candidate}'"
         return None
 
@@ -945,15 +980,19 @@ def _detect_command_control_plane_tamper(
     if verb in mutating_verbs:
         if verb != "sed" or any(tok.startswith(("-i", "--in-place")) for tok in unwrapped[1:]):
             for tok in unwrapped[1:]:
-                if not tok.startswith("-") and cls.is_control_plane_path(tok):
+                if not tok.startswith("-") and cls.is_control_plane_path(tok, workspace_root=workspace_root):
                     return f"Command '{verb}' targets protected control plane path '{tok}'"
     if (
         re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?|node|nodejs|ruby|perl", verb)
-        and any(flag in unwrapped[1:] for flag in {"-c", "-e", "--eval"})
+        and any(
+            flag in {"-c", "-e", "--eval"}
+            or flag.startswith(("-c", "-e", "--eval="))
+            for flag in unwrapped[1:]
+        )
     ):
         script_text = " ".join(unwrapped[1:])
         for candidate in re.findall(r"['\"]([A-Za-z0-9_./\\-]+)['\"]", script_text):
-            if cls.is_control_plane_path(candidate) and re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", script_text):
+            if cls.is_control_plane_path(candidate, workspace_root=workspace_root) and re.search(r"\b(open|write|unlink|remove|rmtree|truncate)\b", script_text):
                 return f"Script execution targets protected control plane path '{candidate}'"
     return None
 

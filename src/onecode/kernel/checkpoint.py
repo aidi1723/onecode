@@ -30,7 +30,7 @@ from onecode.kernel.skill_state_record import (
 )
 from onecode.kernel.state_records import public_state_record
 from onecode.kernel.state_evidence import changed_bits, changed_bands
-from onecode.kernel.wal import decode_balance_mutation_tuple, wal_entry_hash
+from onecode.kernel.wal import decode_balance_mutation_tuple, global_wal_paths, wal_entry_hash
 
 
 
@@ -425,8 +425,16 @@ def append_global_wal_entry(context: OneCodeContext, result: dict[str, Any], *, 
         entry = global_wal_entry(context, result)
         current_prev = last_global_wal_hash(wal_path)
         entry["prev"] = current_prev
-        if current_prev is None and pre_rotate_tail is not None:
-            entry["prev_seg"] = pre_rotate_tail
+        if current_prev is None:
+            prev_seg_tail = pre_rotate_tail
+            if prev_seg_tail is None:
+                for rotated in reversed(global_wal_paths(context.workspace_root)[:-1]):
+                    candidate_tail = last_global_wal_hash(rotated)
+                    if candidate_tail is not None:
+                        prev_seg_tail = candidate_tail
+                        break
+            if prev_seg_tail is not None:
+                entry["prev_seg"] = prev_seg_tail
         entry["hash"] = wal_entry_hash(entry)
         return append_json_line(wal_path, entry, fsync=fsync)
 

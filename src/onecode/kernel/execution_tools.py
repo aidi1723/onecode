@@ -533,11 +533,12 @@ def _run_command(
     read_only_workspace: bool = False,
     sandbox_config: Any | None = None,
 ) -> tuple[int, str, str]:
+    from onecode.kernel.native_pytest import logical_pytest_command
     from onecode.kernel.verifier import logical_unittest_command
 
     # Inspect the logical selection for an exact internally generated guard.
     # The actual launch remains guarded; no caller-controlled bypass flag exists.
-    policy_argv = logical_unittest_command(argv) or argv
+    policy_argv = logical_unittest_command(argv) or logical_pytest_command(argv) or argv
     escape_reason = PathGuard.detect_command_workspace_escape(workspace, policy_argv)
     if escape_reason:
         return 1, "", f"workspace_escape_denied: {escape_reason}"

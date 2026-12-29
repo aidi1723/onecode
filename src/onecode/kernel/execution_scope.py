@@ -77,7 +77,7 @@ _SEARCH_VALUE_FLAGS = frozenset({
 })
 
 _GIT_GLOBAL_VALUE_FLAGS = frozenset({
-    "-C", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--list-cmds",
+    "-C", "-c", "--config-env", "--git-dir", "--work-tree", "--namespace", "--super-prefix", "--list-cmds",
 })
 
 _GIT_PATTERN_VALUE_FLAGS = frozenset({"-S", "-G", "--grep", "--author", "--committer"})
@@ -336,7 +336,10 @@ def is_catastrophic_command(command: Sequence[str] | None) -> bool:
         return True
     if re.search(r"\bfind\b.*(?<!\w)-delete\b", cmd_lower):
         return True
-    if re.search(r"\bpython[0-9]*\s+-c\s+.*shutil\.rmtree\(['\"](\.|\*|src|/|/\*)['\"]\)", cmd_lower):
+    if re.search(
+        r"\b(?:python|pypy)(?:\d+(?:\.\d+)*)?\s+(?:-[a-z0-9]+\s+)*-c\s*.*shutil\.rmtree\(['\"](\.|\*|src|/|/\*)['\"]\)",
+        cmd_lower,
+    ):
         return True
     if re.search(r"\bchmod\s+(-[a-z]*r[a-z]*\s+)?000\s+(/|\.)", cmd_lower):
         return True
@@ -375,7 +378,8 @@ def _unwrap_destructive_wrappers(tokens: list[str]) -> list[str]:
 
 
 def _eval_destructive_tokens(raw_tokens: list[str], raw_segment: str) -> bool:
-    tokens = _unwrap_destructive_wrappers([t.lower() for t in raw_tokens if t])
+    orig_tokens = _unwrap_destructive_wrappers([t for t in raw_tokens if t])
+    tokens = [t.lower() for t in orig_tokens]
     if not tokens:
         return False
     first = posixpath.basename(tokens[0])
@@ -392,10 +396,26 @@ def _eval_destructive_tokens(raw_tokens: list[str], raw_segment: str) -> bool:
         return True
     if first == "chmod" and any("-r" in tok for tok in tokens[1:]) and any("000" in tok for tok in tokens[1:]):
         return True
-    if first in {"python", "python3", "perl", "node", "ruby"}:
-        if any(flag in tokens[1:] for flag in {"-c", "-e"}):
-            if _DESTRUCTIVE_SCRIPT_PATTERNS.search(raw_segment):
-                return True
+    is_python = re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?", first) is not None
+    is_other_interp = first in {"perl", "node", "nodejs", "ruby"}
+    if is_python:
+        has_inline = any(
+            tok == "-c"
+            or tok.startswith("-c")
+            or re.fullmatch(r"-[BIOPSuvEsqdb]+c.*", tok) is not None
+            for tok in orig_tokens[1:]
+        )
+        if has_inline and _DESTRUCTIVE_SCRIPT_PATTERNS.search(raw_segment):
+            return True
+    elif is_other_interp:
+        has_inline = any(
+            tok in {"-e", "--eval"}
+            or tok.startswith("--eval=")
+            or tok.startswith("-e")
+            for tok in orig_tokens[1:]
+        )
+        if has_inline and _DESTRUCTIVE_SCRIPT_PATTERNS.search(raw_segment):
+            return True
     if first == "git" and len(tokens) > 1:
         idx = 1
         while idx < len(tokens):

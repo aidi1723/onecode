@@ -311,11 +311,14 @@ def is_unavailable_pytest_observation(step_or_fields: Any) -> bool:
     fields = _extract_step_fields(step_or_fields)
     command = fields["command"]
     if (fields["action_type"] != "command" or fields["status"] != "error"
-            or fields["exit_code"] not in {1, 125, 126, 127}
             or fields["reason"] not in {None, "tool_not_found", "test_runner_unavailable"}
             or not is_pytest_invocation(command) or observed_mutation_paths(fields)):
         return False
     diagnostic = fields["stderr"].strip()
+    if fields["exit_code"] == 2 and diagnostic == "Trusted installed pytest runner is unavailable.":
+        return True
+    if fields["exit_code"] not in {1, 125, 126, 127}:
+        return False
     if re.search(r"Traceback|AssertionError|\b(?:FAILED|ERRORS?|\d+ (?:failed|passed|errors?))\b",
                  fields["stdout"], re.IGNORECASE):
         return False

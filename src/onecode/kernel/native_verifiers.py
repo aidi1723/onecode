@@ -167,24 +167,22 @@ def _bounded_has_rust_tests(workspace: Path, *, limit: int = 200) -> bool:
     from onecode.kernel.workspace_observation import IGNORED_OBSERVATION_DIRS
 
     scanned = 0
-    for root_name in ('tests', 'src'):
-        base = workspace / root_name
-        if not base.is_dir():
-            continue
-        for current, dirs, files in os.walk(base):
-            dirs[:] = sorted(d for d in dirs if d not in IGNORED_OBSERVATION_DIRS and not d.startswith('.'))
-            for name in sorted(files):
-                if not name.endswith('.rs'):
-                    continue
-                scanned += 1
-                if root_name == 'tests':
-                    return True
-                rel = (Path(current) / name).relative_to(workspace).as_posix()
+    for current, dirs, files in os.walk(workspace):
+        dirs[:] = sorted(d for d in dirs if d not in IGNORED_OBSERVATION_DIRS and not d.startswith('.'))
+        for name in sorted(files):
+            if not name.endswith('.rs'):
+                continue
+            scanned += 1
+            rel = (Path(current) / name).relative_to(workspace).as_posix()
+            parts = rel.split('/')
+            if 'tests' in parts[:-1] or name.endswith('_test.rs') or name == 'tests.rs':
+                return True
+            if 'src' in parts[:-1]:
                 text = _bounded_read_text(workspace, rel)
                 if '#[test]' in text or '#[cfg(test)]' in text:
                     return True
-                if scanned >= limit:
-                    return False
+            if scanned >= limit:
+                return False
     return False
 
 
@@ -240,7 +238,7 @@ def detect_default_workspace_verifier(workspace: Path, *, timeout_ms: int = 6000
     if (workspace / 'Cargo.toml').is_file():
         has_rs_tests = any(rel.endswith('.rs') for rel in tests)
         has_inline_rs_tests = any(
-            rel.startswith('src/') and rel.endswith('.rs')
+            (rel.startswith('src/') or '/src/' in rel) and rel.endswith('.rs')
             and any(marker in _bounded_read_text(workspace, rel) for marker in ('#[test]', '#[cfg(test)]'))
             for rel in impls
         )

@@ -93,6 +93,7 @@ def record_target_verification(
     cwd: Path | str | None = None,
     changed_paths: Sequence[str] = (),
     require_guarded_unittest: bool = False,
+    pytest_completion_token: str | None = None,
 ) -> TargetVerificationRecord | None:
     """Record the latest matching target attempt, including failed attempts.
 
@@ -118,6 +119,30 @@ def record_target_verification(
                                    observation.stdout, observation.stderr, observation.exit_code,
                                    allow_skipped=allow_skipped,
                                ))
+    elif require_guarded_unittest and runner in {"pytest", "py.test"}:
+        from onecode.kernel.native_pytest import PYTEST_GUARD
+        from onecode.kernel.native_verifiers import native_completed_verdict, native_test_runner
+
+        native = native_test_runner(list(command))
+        exit_code = observation.exit_code
+        protected_execution = bool(
+            native is not None
+            and native[0] == "pytest"
+            and isinstance(pytest_completion_token, str)
+            and pytest_completion_token
+            and len(executed) >= 5
+            and list(executed[1:3]) == ["-I", "-c"]
+            and executed[3] == PYTEST_GUARD
+            and executed[4] == pytest_completion_token
+            and list(executed[5:]) == native[1]
+            and isinstance(exit_code, int)
+            and not isinstance(exit_code, bool)
+            and native_completed_verdict(
+                command, exit_code, observation.stdout, observation.stderr,
+                completion_token=pytest_completion_token,
+                allow_skipped=allow_skipped,
+            ) == ("passed", None, None)
+        )
     native_ok = True
     if runner in {"cargo", "go", "npm", "node"}:
         from onecode.kernel.native_verifiers import native_completed_verdict

@@ -13,7 +13,12 @@ import sys
 from typing import Any
 
 from onecode import __version__
+from onecode.kernel.execution_tools import redact_sensitive_text
 from onecode.kernel.path_guard import require_allowed_workspace
+
+
+def _redacted(value: Any) -> str:
+    return redact_sensitive_text(str(value))
 
 PROTOCOL_VERSION = "2024-11-05"
 _TOOLS = (
@@ -237,7 +242,7 @@ def _call_tool(
     try:
         workspace = _workspace(arguments.get("workspace"))
     except ValueError as exc:
-        return _text({"status": "failed", "reason": str(exc)}, is_error=True)
+        return _text({"status": "failed", "reason": _redacted(exc)}, is_error=True)
 
     if name == "onecode_ledger":
         return _text(_ledger(workspace))
@@ -249,7 +254,7 @@ def _call_tool(
         try:
             verified = _verify(workspace, verifier=verifier_id)
         except ValueError as exc:
-            return _text({"status": "failed", "reason": str(exc), "workspace": str(workspace)}, is_error=True)
+            return _text({"status": "failed", "reason": _redacted(exc), "workspace": str(workspace)}, is_error=True)
         return _text(verified, is_error=verified.get("status") == "failed")
     if name == "onecode_locate":
         tb = str(arguments.get("traceback") or "")
@@ -459,7 +464,7 @@ def _handle_recover_workspace(workspace: Path, arguments: dict[str, Any]) -> dic
             "workspace_recovery": adopted.get("workspace_recovery"),
         })
     except (OSError, ValueError) as exc:
-        return _text({"status": "failed", "reason": type(exc).__name__, "detail": str(exc), "workspace": str(workspace)}, is_error=True)
+        return _text({"status": "failed", "reason": type(exc).__name__, "detail": _redacted(exc), "workspace": str(workspace)}, is_error=True)
 
 
 def _handle_inspect(workspace: Path, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -472,7 +477,7 @@ def _handle_inspect(workspace: Path, arguments: dict[str, Any]) -> dict[str, Any
     try:
         run_id = validate_run_id(raw_run_id.strip())
     except ValueError as exc:
-        return _text({"status": "failed", "reason": "invalid_run_id", "detail": str(exc)}, is_error=True)
+        return _text({"status": "failed", "reason": "invalid_run_id", "detail": _redacted(exc)}, is_error=True)
     exit_code, result = inspect_run(workspace, run_id)
     summary = _compact_mcp_run_summary(workspace, result if isinstance(result, dict) else {"run_id": run_id})
     summary["exit_code"] = exit_code
@@ -581,7 +586,7 @@ def _handle_run_task(
         summary = _compact_mcp_run_summary(workspace, result)
         return _text(summary, is_error=summary.get("status") != "completed")
     except (ValueError, RunIdConflict, MissingModelApiKey, ModelProviderError, TimeoutError) as exc:
-        return _text({"status": "failed", "reason": type(exc).__name__, "detail": str(exc), "workspace": str(workspace)}, is_error=True)
+        return _text({"status": "failed", "reason": type(exc).__name__, "detail": _redacted(exc), "workspace": str(workspace)}, is_error=True)
 
 
 def _doctor() -> dict[str, Any]:
@@ -686,7 +691,7 @@ def _audit(workspace: Path, *, status_code: int | None = None) -> dict[str, Any]
         return {
             "status": "failed",
             "reason": "wal_integrity_compromised",
-            "detail": str(exc),
+            "detail": _redacted(exc),
             "workspace": str(workspace),
         }
     if status_code is not None:

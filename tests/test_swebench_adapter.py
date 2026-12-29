@@ -70,12 +70,16 @@ class TestSWEBenchAdapter(unittest.TestCase):
         (ws / ".git").mkdir(parents=True)
         (ws / "astropy").mkdir()
         calls: list[list[str]] = []
+        expected_head = "d16bfe05a744909de4b27f5875fe0d4ed41ce607"
 
         def fake_run(cmd, **_kwargs):
-            calls.append([str(part) for part in cmd])
-            return subprocess.CompletedProcess(cmd, 0)
+            parts = [str(part) for part in cmd]
+            calls.append(parts)
+            if parts[:2] == ["git", "rev-parse"]:
+                return subprocess.CompletedProcess(cmd, 0, stdout=expected_head + "\n", stderr="")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
 
-        inst = {"repo": "astropy/astropy", "base_commit": "d16bfe05a744909de4b27f5875fe0d4ed41ce607"}
+        inst = {"repo": "astropy/astropy", "base_commit": expected_head}
         with (
             patch("scripts.swebench_adapter.subprocess.run", side_effect=fake_run),
             patch("scripts.swebench_adapter.shutil.which", return_value="/usr/bin/docker"),
@@ -94,9 +98,10 @@ class TestSWEBenchAdapter(unittest.TestCase):
         self.assertEqual((ws / "astropy" / "_version.py").read_text(encoding="utf-8"), 'version = "4.3.dev0"\n')
 
         calls.clear()
+        expected_head = "29e336bd9"
         pytest_ws = self.root / "pytest-ws"
         (pytest_ws / ".git").mkdir(parents=True)
-        pytest_inst = {"repo": "pytest-dev/pytest", "base_commit": "29e336bd9"}
+        pytest_inst = {"repo": "pytest-dev/pytest", "base_commit": expected_head}
         with (
             patch("scripts.swebench_adapter.subprocess.run", side_effect=fake_run),
             patch("scripts.swebench_adapter.shutil.which", return_value="/usr/bin/docker"),

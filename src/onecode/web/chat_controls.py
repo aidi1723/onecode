@@ -1,6 +1,7 @@
 """Stateless per-conversation chat controls and OpenAI tools/tool_calls passthrough."""
 from __future__ import annotations
 
+import http.client
 import json
 import os
 from pathlib import Path
@@ -514,12 +515,18 @@ def direct_tool_chat_completion(
             except urllib.error.URLError as exc:
                 last_error = ModelProviderError(f"tool chat request failed: {redact_sensitive_text(str(exc.reason))}", retryable=True)
                 last_error.__cause__ = exc
+            except (http.client.HTTPException, OSError) as exc:
+                last_error = ModelProviderError(f"tool chat request failed: {redact_sensitive_text(str(exc))}", retryable=True)
+                last_error.__cause__ = exc
             except ModelProviderError as exc:
                 last_error = ModelProviderError(redact_sensitive_text(str(exc)), status_code=exc.status_code, retryable=exc.retryable)
                 if exc.retryable is False:
                     raise last_error from exc
             except json.JSONDecodeError as exc:
                 raise ModelProviderError("tool chat response was not valid JSON") from exc
+            except UnicodeDecodeError as exc:
+                last_error = ModelProviderError("tool chat response contained invalid UTF-8 bytes", retryable=True)
+                last_error.__cause__ = exc
             except ValueError as exc:
                 raise ModelProviderError("tool chat response exceeds maximum size") from exc
         if raw is not None:

@@ -199,7 +199,7 @@ def inspect_global_wal_tail_corruption(workspace_root: Path) -> dict[str, Any] |
                 "wal_path": active_path,
                 "valid_entry_count": valid_count,
                 "valid_prefix_bytes": start,
-                "last_valid_hash": previous_hash,
+                "last_valid_hash": previous_hash if previous_hash is not None else previous_segment_tail,
                 "corrupt_tail_bytes": len(raw) - start,
                 "corrupt_tail_sha256": hashlib.sha256(raw[start:]).hexdigest(),
                 "corrupt_tail_raw": raw[start:],

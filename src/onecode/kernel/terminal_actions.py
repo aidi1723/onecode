@@ -78,13 +78,19 @@ from onecode.kernel.terminal_types import (
     TerminalObservation,
     _SANDBOX_INFRA_FAILURE_REASONS,
 )
-from onecode.kernel.terminal_verification import record_target_verification
+from onecode.kernel.terminal_verification import record_target_verification, target_command_matches
 from onecode.kernel.verifier import (
     guarded_unittest_command,
     logical_unittest_command,
     unittest_completion_matches,
+    verifier_allows_skipped,
 )
-from onecode.kernel.native_verifiers import guarded_go_test_command
+from onecode.kernel.native_pytest import guarded_pytest_command
+from onecode.kernel.native_verifiers import (
+    guarded_go_test_command,
+    native_completed_verdict,
+    native_test_runner,
+)
 from pathlib import Path
 from typing import (
     Any,
@@ -492,6 +498,20 @@ def _check_finish_nominal_actual_alignment(
         stderr=stderr,
     )
 
+def _command_allow_skipped(session: Any, logical_command: Sequence[str]) -> bool:
+    if logical_command:
+        specs: list[Any] = list(getattr(session, "verifier_specs", ()) or ())
+        single = getattr(session, "verifier_spec", None)
+        if single is not None:
+            specs.append(single)
+        for spec in specs:
+            if getattr(spec, "allow_skipped", False) and target_command_matches(
+                spec, logical_command, workspace=session.workspace
+            ):
+                return verifier_allows_skipped(True)
+    return verifier_allows_skipped(False)
+
+
 def _invoke_run_command_tool(
     tool: Any,
     command: tuple[str, ...],
@@ -499,8 +519,15 @@ def _invoke_run_command_tool(
     *,
     read_only: bool,
     sandbox_config: Any | None = None,
+    guard_pytest: bool = False,
 ) -> dict[str, Any]:
-    actual = tuple(guarded_go_test_command(guarded_unittest_command(list(command))))
+    native = native_test_runner(list(command))
+    pytest_token: str | None = None
+    if guard_pytest and native is not None and native[0] == "pytest":
+        wrapped, pytest_token = guarded_pytest_command(list(command), native[1])
+        actual = tuple(wrapped)
+    else:
+        actual = tuple(guarded_go_test_command(guarded_unittest_command(list(command))))
     timeout_seconds = 60
     if sandbox_config is not None:
         cfg_timeout = getattr(sandbox_config, "timeout_seconds", None)
@@ -509,7 +536,10 @@ def _invoke_run_command_tool(
     params = {"argv": list(actual), "timeout_seconds": timeout_seconds}
 
     def record(result: dict[str, Any]) -> dict[str, Any]:
-        return {**result, "logical_command": command, "executed_command": actual}
+        payload = {**result, "logical_command": command, "executed_command": actual}
+        if pytest_token is not None:
+            payload["pytest_completion_token"] = pytest_token
+        return payload
 
     kwargs: dict[str, Any] = {}
     try:
@@ -557,12 +587,22 @@ def _run_command_with_runner_adaptation(
     banner = ""
     try:
         call_kwargs: dict[str, Any] = {"read_only": read_only}
+        verifier_spec = getattr(session, "verifier_spec", None)
+        guard_pytest = bool(
+            verifier_spec is not None
+            and target_command_matches(verifier_spec, command, workspace=session.workspace)
+        )
         if invoke_tool is None:
             call_kwargs["sandbox_config"] = sandbox_config
+            if guard_pytest:
+                call_kwargs["guard_pytest"] = True
         else:
             try:
-                if "sandbox_config" in inspect.signature(caller).parameters:
+                sig_params = inspect.signature(caller).parameters
+                if "sandbox_config" in sig_params:
                     call_kwargs["sandbox_config"] = sandbox_config
+                if guard_pytest and "guard_pytest" in sig_params:
+                    call_kwargs["guard_pytest"] = True
             except (ValueError, TypeError):
                 pass
         res = caller(tool, command, session.workspace, **call_kwargs)
@@ -663,9 +703,13 @@ def _execute_command(
         session._candidate_restore_error = True
         observation = replace(observation, status='halted', reason='read_error',
                               stderr='Post-command workspace/rollback observation failed; no receipt can be issued.')
+    logical_cmd = observation.logical_command or logical_unittest_command(list(observation.executed_command)) or ()
     if (observation.exit_code == 0
             and logical_unittest_command(list(observation.executed_command)) is not None
-            and not unittest_completion_matches(observation.stdout, observation.stderr, observation.exit_code)):
+            and not unittest_completion_matches(
+                observation.stdout, observation.stderr, observation.exit_code,
+                allow_skipped=_command_allow_skipped(session, logical_cmd),
+            )):
         # Keep the observed process exit code; successful exit is not proof that
         # the guard completed its selected tests and post-run integrity checks.
         observation = replace(observation, status="error", reason="verifier_empty_or_aborted")
@@ -976,10 +1020,10 @@ def _execute_command_raw(
                 payload = core_bytes.get(rel) or (snap_orig.get(rel) if isinstance(snap_orig, dict) else None)
                 if payload is not None:
                     try:
-                        target = session.workspace / rel
-                        target.parent.mkdir(parents=True, exist_ok=True)
-                        target.write_bytes(payload)
-                    except OSError:
+                        from onecode.kernel.workspace_snapshot import _safe_write_contained_file
+
+                        _safe_write_contained_file(session.workspace, rel, payload)
+                    except (OSError, ValueError):
                         pass
             return TerminalObservation(
                 action_type="command",
@@ -1019,14 +1063,7 @@ def _execute_command_raw(
         )
         if observation.reason == "test_runner_unavailable" and res.get("reason") is None:
             return observation
-        record = record_target_verification(
-            session.verifier_spec, observation.logical_command or observation.executed_command, observation,
-            workspace=session.workspace, source_before=pre_hashes, source_after=post_hashes,
-            test_hashes=session.initial_test_hashes, changed_paths=observation.changed_paths or (),
-            require_guarded_unittest=True,
-        )
-        if record is not None:
-            session._target_verification = record
+        observation = _record_command_target_verification(session, res, observation, pre_hashes, post_hashes)
         return observation
 
     except (OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.SubprocessError) as ex:
@@ -1036,6 +1073,35 @@ def _execute_command_raw(
             (record_rollback or _record_command_rollback_changes)(session, cmd_baseline)
         except (OSError, ValueError, RuntimeError):
             session._command_reconciliation_error = True
+
+
+def _record_command_target_verification(
+    session: Any,
+    res: Mapping[str, Any],
+    observation: TerminalObservation,
+    pre_hashes: Mapping[str, str],
+    post_hashes: Mapping[str, str],
+) -> TerminalObservation:
+    pytest_token = res.get("pytest_completion_token") if isinstance(res.get("pytest_completion_token"), str) else None
+    logical_cmd = observation.logical_command or observation.executed_command
+    if pytest_token is not None and observation.exit_code == 0:
+        verdict = native_completed_verdict(
+            logical_cmd, 0, observation.stdout, observation.stderr,
+            completion_token=pytest_token,
+            allow_skipped=_command_allow_skipped(session, logical_cmd),
+        )
+        if verdict is not None and verdict[0] != "passed":
+            observation = replace(observation, status="error", reason=verdict[1] or "verifier_empty_or_aborted")
+    record = record_target_verification(
+        session.verifier_spec, logical_cmd, observation,
+        workspace=session.workspace, source_before=pre_hashes, source_after=post_hashes,
+        test_hashes=session.initial_test_hashes, changed_paths=observation.changed_paths or (),
+        require_guarded_unittest=True,
+        pytest_completion_token=pytest_token,
+    )
+    if record is not None:
+        session._target_verification = record
+    return observation
 
 def _finish_source_contract_error(session: Any, current_changes: set[str]) -> TerminalObservation | None:
     """Check syntax, undefined names, and downstream exports before acceptance."""
