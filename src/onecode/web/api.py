@@ -347,7 +347,21 @@ class OneCodeRequestHandler(BaseHTTPRequestHandler):
             if not self._authorized():
                 self._send_json(error_payload("unauthorized", "invalid OneCode API token"), status_code=401)
                 return
-            payload, status_code = handle_onecode_audit_self()
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                content_length = int(raw_len)
+            except ValueError:
+                content_length = 0
+            if content_length > 0:
+                body = self._read_json_or_send_error()
+                if body is None:
+                    return
+                if isinstance(body, dict) and body.get("workspace"):
+                    payload, status_code = handle_onecode_audit_self(body)
+                else:
+                    payload, status_code = handle_onecode_audit_self()
+            else:
+                payload, status_code = handle_onecode_audit_self()
             self._send_json(payload, status_code=status_code)
             return
         if path != "/v1/chat/completions":
@@ -464,6 +478,19 @@ def run_server(host: str = "127.0.0.1", port: int = 19080) -> None:
         raise ValueError(
             f"Security error: Cannot bind to non-loopback host '{host}' with allow_unauthenticated=true and no ONECODE_API_TOKEN. "
             "Either bind to a loopback address (127.0.0.1, localhost, ::1), set ONECODE_API_TOKEN, or disable allow_unauthenticated."
+        )
+
+    effective_agent = os.getenv("ONECODE_AGENT_MODE", "").strip().lower() or "terminal"
+    effective_approval = os.getenv("ONECODE_APPROVAL_MODE", "").strip().lower() or "strict"
+    if effective_agent in {"terminal", "phased_terminal"} and effective_approval == "strict":
+        import sys
+
+        print(
+            "[onecode serve] Notice: agent_mode="
+            f"{effective_agent} with approval_mode=strict blocks writes/commands without a plan_id. "
+            "Pass --approval-mode scoped_auto or launch via `onecode shell` for interactive approvals.",
+            file=sys.stderr,
+            flush=True,
         )
 
     server = ThreadingHTTPServer((host, port), OneCodeRequestHandler)

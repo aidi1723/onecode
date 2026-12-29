@@ -91,18 +91,46 @@ def _declared_execution_steps(plan: ModelPlan) -> list[ExecutionStep]:
 
 def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
     declared = _declared_execution_steps(plan) if plan.execution_steps else []
-    if declared and _execution_steps_mutate(plan.execution_steps):
+    if not plan.assets and not plan.patches:
         return ExecutionPlan(task=plan.task, steps=declared)
 
-    steps = list(declared)
-    prior_ids = [step.id for step in declared]
-    asset_step_ids = []
+    declared_ids = {step.id for step in declared}
+    existing_ops: set[tuple[str, str]] = {
+        (tool.tool_name, str(tool.params.get("path") or ""))
+        for step in declared
+        for tool in step.tool_calls
+        if tool.tool_name in {"write_text", "patch_text"}
+    }
+    readonly_declared = [
+        step for step in declared
+        if not any(tool.tool_name in _MUTATING_MODEL_TOOLS for tool in step.tool_calls)
+    ]
+    mutating_declared = [
+        step for step in declared
+        if any(tool.tool_name in _MUTATING_MODEL_TOOLS for tool in step.tool_calls)
+    ]
+    prior_ids = [step.id for step in readonly_declared]
+
+    def _unique_id(prefix: str, index: int) -> str:
+        candidate = f"{prefix}-{index}"
+        if candidate not in declared_ids:
+            declared_ids.add(candidate)
+            return candidate
+        alt = f"plan-{prefix}-{index}"
+        suffix = index
+        while alt in declared_ids:
+            suffix += 1
+            alt = f"plan-{prefix}-{suffix}"
+        declared_ids.add(alt)
+        return alt
+
+    asset_steps: list[ExecutionStep] = []
     for index, asset in enumerate(plan.assets, start=1):
-        step_id = f"asset-{index}"
-        asset_step_ids.append(step_id)
-        steps.append(
+        if ("write_text", asset.path) in existing_ops:
+            continue
+        asset_steps.append(
             ExecutionStep(
-                id=step_id,
+                id=_unique_id("asset", index),
                 description=f"write {asset.path}",
                 depends_on=list(prior_ids),
                 tool_calls=[
@@ -113,10 +141,15 @@ def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
                 ],
             )
         )
+    asset_step_ids = [step.id for step in asset_steps]
+
+    patch_steps: list[ExecutionStep] = []
     for index, patch in enumerate(plan.patches, start=1):
-        steps.append(
+        if ("patch_text", patch.path) in existing_ops:
+            continue
+        patch_steps.append(
             ExecutionStep(
-                id=f"patch-{index}",
+                id=_unique_id("patch", index),
                 description=f"patch {patch.path}",
                 depends_on=[*prior_ids, *asset_step_ids],
                 tool_calls=[
@@ -131,7 +164,22 @@ def execution_plan_from_model_plan(plan: ModelPlan) -> ExecutionPlan:
                 ],
             )
         )
-    return ExecutionPlan(task=plan.task, steps=steps)
+    patch_step_ids = [step.id for step in patch_steps]
+    mutation_deps = [*asset_step_ids, *patch_step_ids]
+    wired_mutating = [
+        ExecutionStep(
+            id=step.id,
+            description=step.description,
+            depends_on=list(dict.fromkeys([*step.depends_on, *mutation_deps])),
+            mode=step.mode,
+            tool_calls=list(step.tool_calls),
+        )
+        for step in mutating_declared
+    ]
+    return ExecutionPlan(
+        task=plan.task,
+        steps=[*readonly_declared, *asset_steps, *patch_steps, *wired_mutating],
+    )
 
 
 def asset_patch_steps_approved(plan: ModelPlan, approval_callback: Callable[[ExecutionStep], bool]) -> bool:
@@ -269,8 +317,9 @@ def _execute_model_plan_locked(
     if plan.execution_steps:
         context = create_context(workspace_root=workspace, run_id=run_id, resume_from_run_id=resume_from_run_id,
                                  new_run=not _continue_run)
+        compiled_plan = execution_plan_from_model_plan(plan)
         trace = execute_plan(
-            execution_plan_from_model_plan(plan),
+            compiled_plan,
             workspace=workspace,
             run_id=context.run_id,
             resume_from_run_id=resume_from_run_id,
@@ -280,7 +329,7 @@ def _execute_model_plan_locked(
             _continue_run=True,
         )
         trace_dict = execution_trace_to_dict(trace)
-        requested_count = len(plan.execution_steps)
+        requested_count = len(compiled_plan.steps)
         completed_count = sum(step.status == "completed" for step in trace.step_results)
         skipped_count = sum(step.status == "skipped" for step in trace.step_results)
         failed_count = sum(step.status == "failed" for step in trace.step_results)

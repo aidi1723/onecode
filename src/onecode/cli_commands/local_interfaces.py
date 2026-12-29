@@ -15,6 +15,18 @@ def register_local_interface_commands(subparsers: argparse._SubParsersAction) ->
     serve_parser.add_argument("--host", default="127.0.0.1")
     serve_parser.add_argument("--port", type=int, default=19080)
     serve_parser.add_argument("--allow-unauthenticated-local", action="store_true")
+    serve_parser.add_argument(
+        "--agent-mode",
+        choices=["terminal", "phased_terminal", "classic"],
+        default=None,
+        help="Default agent execution mode for incoming API requests.",
+    )
+    serve_parser.add_argument(
+        "--approval-mode",
+        choices=["strict", "scoped_auto"],
+        default=None,
+        help="Default approval mode for incoming API requests.",
+    )
 
     shell_parser = subparsers.add_parser("shell")
     shell_parser.description = "Launch the local OneCode Agent shell with LibreChat."
@@ -64,6 +76,10 @@ def dispatch_local_interface_command(
 
         if args.allow_unauthenticated_local:
             os.environ["ONECODE_ALLOW_UNAUTHENTICATED"] = "true"
+        if getattr(args, "agent_mode", None):
+            os.environ["ONECODE_AGENT_MODE"] = args.agent_mode
+        if getattr(args, "approval_mode", None):
+            os.environ["ONECODE_APPROVAL_MODE"] = args.approval_mode
         run_server(host=args.host, port=args.port)
         return 0
 

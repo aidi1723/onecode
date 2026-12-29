@@ -64,8 +64,66 @@ def _parse_mocha_counts(text: str, exit_code: int) -> tuple[int, int] | None:
     return passing, total
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_GO_PKG_FOOTER_RE = re.compile(r"^(?:ok|FAIL|\?)\s+\S+", re.MULTILINE)
+_GO_ROW_RE = re.compile(r"^--- (PASS|FAIL|SKIP): ([^\s]+)", re.MULTILINE)
+
+
+def _strip_ansi(value: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", value) if "\x1b[" in value else value
+
+
+def _parse_go_verbose_counts(text: str, exit_code: int) -> tuple[int, int] | None:
+    """Parse `go test -v` per package block so duplicate names across packages do not collide."""
+    cases: dict[tuple[str, str], str] = {}
+    cursor = 0
+    block_idx = 0
+    matches = list(_GO_PKG_FOOTER_RE.finditer(text))
+    if not matches:
+        rows = _GO_ROW_RE.findall(text)
+        block_cases = {("pkg-0", name): status.lower() for status, name in rows}
+        if len(rows) != len(block_cases):
+            return None
+        cases = block_cases
+    else:
+        for match in matches:
+            segment = text[cursor : match.start()]
+            cursor = match.end()
+            rows = _GO_ROW_RE.findall(segment)
+            if not rows:
+                continue
+            pkg_key = f"pkg-{block_idx}"
+            block_idx += 1
+            seen_in_pkg: dict[tuple[str, str], str] = {}
+            for status, name in rows:
+                key = (pkg_key, name)
+                if key in seen_in_pkg:
+                    return None
+                seen_in_pkg[key] = status.lower()
+            cases.update(seen_in_pkg)
+        tail_rows = _GO_ROW_RE.findall(text[cursor:])
+        if tail_rows:
+            pkg_key = f"pkg-{block_idx}"
+            seen_in_pkg = {}
+            for status, name in tail_rows:
+                key = (pkg_key, name)
+                if key in seen_in_pkg:
+                    return None
+                seen_in_pkg[key] = status.lower()
+            cases.update(seen_in_pkg)
+    if exit_code == 0 and re.search(r"^FAIL(?:\s|$)", text, re.MULTILINE):
+        return None
+    if not cases:
+        return None
+    passed = sum(status == "pass" for status in cases.values())
+    failed = sum(status == "fail" for status in cases.values())
+    if (exit_code == 0 and failed) or (exit_code != 0 and not failed):
+        return None
+    return passed, len(cases)
+
+
 def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: int) -> tuple[int, int] | None:
-    text = stdout + '\n' + stderr
+    text = _strip_ansi(stdout + '\n' + stderr)
     if runner == 'node':
         return _parse_node_test_counts(text, exit_code)
     if runner == 'cargo':
@@ -112,18 +170,13 @@ def parse_native_test_counts(runner: str, stdout: str, stderr: str, exit_code: i
                 return None
             if exit_code != 0 and not any(value == 'fail' for value in packages.values()):
                 return None
+            if not cases:
+                return None
+            passed = sum(status == 'pass' for status in cases.values())
+            failed = sum(status == 'fail' for status in cases.values())
+            total = len(cases)
         else:
-            rows = re.findall(r'^--- (PASS|FAIL|SKIP): ([^\s]+)', text, re.MULTILINE)
-            cases = {('', name): status.lower() for status, name in rows}
-            if len(rows) != len(cases):
-                return None
-            if exit_code == 0 and re.search(r'^FAIL(?:\s|$)', text, re.MULTILINE):
-                return None
-        if not cases:
-            return None
-        passed = sum(status == 'pass' for status in cases.values())
-        failed = sum(status == 'fail' for status in cases.values())
-        total = len(cases)
+            return _parse_go_verbose_counts(text, exit_code)
     elif runner == 'npm':
         summaries = re.findall(r'^Tests:\s*(.+)$', text, re.MULTILINE)
         if not summaries:

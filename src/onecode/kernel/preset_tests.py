@@ -40,13 +40,29 @@ def new_test_asset_allowed(path: str, existing_preset_tests: set[str] | None) ->
 
 
 
+_POLYGLOT_TEST_SUFFIXES = (
+    ".py",
+    "_test.go",
+    ".rs",
+    ".test.js",
+    ".test.mjs",
+    ".test.cjs",
+    ".test.ts",
+    ".test.tsx",
+    ".spec.js",
+    ".spec.ts",
+)
+
+
 def preset_test_hashes(workspace_root: Path) -> dict[str, str]:
     tests_dir = workspace_root / "tests"
     if not tests_dir.is_dir():
         return {}
     hashes: dict[str, str] = {}
-    for file_path in sorted(tests_dir.rglob("*.py")):
+    for file_path in sorted(tests_dir.rglob("*")):
         if "__pycache__" in file_path.parts or not file_path.is_file():
+            continue
+        if not file_path.name.casefold().endswith(_POLYGLOT_TEST_SUFFIXES):
             continue
         rel = file_path.relative_to(workspace_root).as_posix()
         hashes[rel] = hashlib.sha256(file_path.read_bytes()).hexdigest()

@@ -432,8 +432,8 @@ def preflight_shell(config: ShellLaunchConfig) -> dict[str, object]:
     npm_path, npm_version = _resolved_command_version("npm")
     if _version_tuple(node_version) < (20, 19, 0):
         raise RuntimeError("Node 20.19 or newer is required")
-    if _version_tuple(npm_version)[0] != 11:
-        raise RuntimeError("npm major version 11 is required")
+    if _version_tuple(npm_version)[0] < 10:
+        raise RuntimeError("npm 10 or newer is required")
     provenance = librechat_provenance(config)
     state_root = shell_state_root(config)
     state_root.mkdir(parents=True, exist_ok=True, mode=0o700)

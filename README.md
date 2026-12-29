@@ -163,8 +163,8 @@ OneCode 将调度治理形式化为**确定性控制论有限状态自动机**�
 System state is spanned by a 6-bit boolean vector:  
 系统运行状态由 6-bit 布尔向量严格张成：
 $$s = (b_5, b_4, b_3, b_2, b_1, b_0) \in \{0, 1\}^6 \cong \mathbb{Z}_{64}$$
-- **Outer Phase Vector ($\phi_{\text{out}} = (b_5, b_4, b_3)$)**: Contract rules, sandbox constraints, and scheduling context. （外部规则契约与沙箱上下文相）
-- **Inner Phase Vector ($\phi_{\text{in}} = (b_2, b_1, b_0)$)**: Physical file state, verifier outcomes, and tool execution telemetry. （内部文件资产与测试执行遥测相）
+- **Outer Phase Vector**, $\phi_{\text{out}} = (b_5, b_4, b_3)$: Contract rules, sandbox constraints, and scheduling context. （外部规则契约与沙箱上下文相）
+- **Inner Phase Vector**, $\phi_{\text{in}} = (b_2, b_1, b_0)$: Physical file state, verifier outcomes, and tool execution telemetry. （内部文件资产与测试执行遥测相）
 
 ### 2. Static Lookup Consistency & Scope / 静态查表一致性校验与作用边界
 The finite 64-state Q6 `transition graph` satisfies discrete monotonicity $\Delta V(s) = V(\mathcal{T}(s)) - V(s) \le 0$ under the table-consistency Lyapunov score:
@@ -178,7 +178,7 @@ where this state-code lookup consistency check combines:
 
 Specifically, the static lookup graph contains **56 self-loop fixed points** (terminal halts or idempotent checkpoint attractors under repeated identical fault inputs) and **8 strictly energy-decreasing edges** ($\Delta V < 0$ for reversible recovery/cooldown paths); bounded runtime termination across multi-turn execution is enforced orthogonally by `--max-turns`, `turn_budget`, stagnation/repeat guards, and resource budgets rather than by $V(s)$ alone. Irreversible safety violations jump deterministically to boundary halts (e.g. `40: safety_boundary`).
 
-静态迁移表共包含 **56 个自环不动点**与 **8 条严格降能迁移边**（$\Delta V < 0$），用于验证静态规则表本身无环自洽；真实多轮运行的有界终止则由 `--max-turns`、`turn_budget`、重复动作阻断与资源配额门禁正交保证。当发生不可逆越权故障时，系统直接跃迁至硬阻断边界态（如 `40: safety_boundary`）。
+静态迁移表共包含 **56 个自环不动点**与 **8 条严格降能迁移边**（满足 $\Delta V < 0$ ），用于验证静态规则表本身无环自洽；真实多轮运行的有界终止则由 `--max-turns`、`turn_budget`、重复动作阻断与资源配额门禁正交保证。当发生不可逆越权故障时，系统直接跃迁至硬阻断边界态（如 `40: safety_boundary`）。
 
 `ONECODE_GOVERNANCE_MODE=off|evidence` is separate from `ONECODE_PLANNING_MODE=autonomous|guarded|degraded`. The default `evidence` policy uses workspace size, observed edits and verifier receipts for scheduling, sampling and recovery. `off` is an ablation setting, not a way to skip permissions or verification.
 

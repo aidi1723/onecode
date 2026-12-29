@@ -926,8 +926,14 @@ def handle_onecode_doctor() -> tuple[dict[str, Any], int]:
     return _bound("run_doctor")(), 200
 
 
-def handle_onecode_audit_self() -> tuple[dict[str, Any], int]:
-    return _bound("audit_self")(Path.cwd(), _bound("run_doctor"), run_unittest=False), 200
+def handle_onecode_audit_self(params: dict[str, Any] | None = None) -> tuple[dict[str, Any], int]:
+    workspace = Path.cwd()
+    if isinstance(params, dict) and isinstance(params.get("workspace"), str) and params["workspace"].strip():
+        try:
+            workspace = _bound("workspace_from_value")(params["workspace"])
+        except ValueError as exc:
+            return error_payload("invalid_workspace", str(exc)), 400
+    return _bound("audit_self")(workspace, _bound("run_doctor"), run_unittest=False), 200
 
 
 def handle_onecode_run_evidence(run_id: str, params: dict[str, Any]) -> tuple[dict[str, Any], int]:
@@ -1356,7 +1362,9 @@ def handle_chat_completion(
         except MissingModelApiKey as exc:
             return error_payload("model_configuration_missing", str(exc)), 503
         except ModelProviderError as exc:
-            return error_payload("model_provider_error", str(exc)), 502
+            from onecode.kernel.execution_tools import redact_sensitive_text
+
+            return error_payload("model_provider_error", redact_sensitive_text(str(exc))), 502
         return chat_completion_payload(content, model, {"status": "completed", "run_id": run_id}, "chat"), 200
 
     task_to_run, run_extras, early_response = _prepare_web_run_call(

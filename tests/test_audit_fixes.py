@@ -67,12 +67,12 @@ class MultiLangVerifierAndIdentityTests(unittest.TestCase):
             assert spec is not None
             self.assertEqual((spec.id, spec.command), ("go-test", ["go", "test", "./..."]))
 
-        self.assertEqual(guarded_go_test_command(["go", "test", "./..."]), ["go", "test", "-v", "./..."])
+        self.assertEqual(guarded_go_test_command(["go", "test", "./..."]), ["go", "test", "-json", "./..."])
         self.assertEqual(guarded_go_test_command(["go", "test", "-v", "./..."]), ["go", "test", "-v", "./..."])
         self.assertEqual(guarded_go_test_command(["go", "test", "-json", "./..."]), ["go", "test", "-json", "./..."])
-        self.assertEqual(guarded_go_test_command(["go", "test", "./...", "--", "-v"]), ["go", "test", "-v", "./...", "--", "-v"])
+        self.assertEqual(guarded_go_test_command(["go", "test", "./...", "--", "-v"]), ["go", "test", "-json", "./...", "--", "-v"])
         wrapped, token, is_ut = _guarded_declared_command(["go", "test", "./..."])
-        self.assertEqual((wrapped, token, is_ut), (["go", "test", "-v", "./..."], None, False))
+        self.assertEqual((wrapped, token, is_ut), (["go", "test", "-json", "./..."], None, False))
         self.assertEqual(
             parse_native_test_counts("go", "--- PASS: TestA (0.00s)\nok  \texample.com/demo\t0.003s\n", "", 0),
             (1, 1),

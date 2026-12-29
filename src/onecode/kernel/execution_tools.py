@@ -1059,14 +1059,37 @@ def _sensitive_environment_values() -> tuple[str, ...]:
         and value.strip().lower() not in _NON_SECRET_ENV_VALUES
         and any(marker in key.upper() for marker in SENSITIVE_ENV_MARKERS)
     }
+
+    def _add_secret(candidate: Any) -> None:
+        if (
+            isinstance(candidate, str)
+            and len(candidate) >= 4
+            and candidate.strip().lower() not in _NON_SECRET_ENV_VALUES
+        ):
+            values.add(candidate)
+
+    raw_fb_env = os.environ.get("ONECODE_FALLBACK_ENDPOINTS", "").strip()
+    if raw_fb_env:
+        try:
+            parsed_fb = json.loads(raw_fb_env)
+        except (ValueError, TypeError):
+            parsed_fb = None
+        if isinstance(parsed_fb, list):
+            for entry in parsed_fb:
+                if isinstance(entry, dict):
+                    _add_secret(entry.get("api_key"))
     try:
         from onecode.kernel.model_config import read_model_config
 
-        stored_key = read_model_config(include_secret=True).get("api_key")
+        stored = read_model_config(include_secret=True)
+        _add_secret(stored.get("api_key"))
+        raw_fallbacks = stored.get("fallback_endpoints")
+        if isinstance(raw_fallbacks, list):
+            for entry in raw_fallbacks:
+                if isinstance(entry, dict):
+                    _add_secret(entry.get("api_key"))
     except (OSError, ValueError, json.JSONDecodeError):
-        stored_key = ""
-    if isinstance(stored_key, str) and len(stored_key) >= 4:
-        values.add(stored_key)
+        pass
     return tuple(sorted(values, key=len, reverse=True))
 
 

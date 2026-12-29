@@ -273,7 +273,7 @@ def detect_default_workspace_verifier(workspace: Path, *, timeout_ms: int = 6000
 
 
 def guarded_go_test_command(command: Sequence[str]) -> list[str]:
-    """Ensure declared or invoked `go test` emits per-test lines parseable by count checks."""
+    """Ensure declared or invoked `go test` emits structured JSON events with package identity."""
     parsed = native_test_runner(command)
     if parsed is None or parsed[0] != 'go':
         return list(command)
@@ -281,31 +281,70 @@ def guarded_go_test_command(command: Sequence[str]) -> list[str]:
     scan = args[:args.index('--')] if '--' in args else args
     if '-v' in scan or '-json' in scan:
         return list(command)
-    return [command[0], command[1], '-v', *command[2:]]
+    return [command[0], command[1], '-json', *command[2:]]
+
+
+def _is_go_test_json_stream(stdout: str) -> bool:
+    for line in stdout.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if not stripped.startswith('{'):
+            continue
+        try:
+            item = json.loads(stripped)
+        except ValueError:
+            continue
+        if isinstance(item, dict) and 'Action' in item and 'Package' in item:
+            return True
+    return False
 
 
 def native_completed_verdict(command: Sequence[str], code: int, stdout: str, stderr: str,
-                             *, completion_token: str | None = None) -> tuple[str, str | None, str | None] | None:
+                             *, completion_token: str | None = None,
+                             allow_skipped: bool = False) -> tuple[str, str | None, str | None] | None:
     parsed = native_test_runner(command)
     if parsed is None:
         return None
     if code != 0:
         return 'failed', 'verifier_failed', 'command_failed'
-    text = stdout + '\n' + stderr
-    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|aborted|interrupted)', text):
-        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
-    if re.search(r'(?m)(?:^|\s)(?:FAIL|FAILED|ERROR)(?:\s|:|$)', text):
-        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+    from onecode.kernel.runner_counts import _strip_ansi
     from onecode.kernel.terminal_prompt_projection import _parse_test_assertion_counts
+    from onecode.kernel.verifier import verifier_allows_skipped
+
+    effective_allow_skipped = verifier_allows_skipped(allow_skipped)
+    go_json = parsed[0] == 'go' and _is_go_test_json_stream(stdout)
+    clean_stderr = _strip_ansi(stderr)
+    clean_text = clean_stderr if go_json else _strip_ansi(stdout + '\n' + stderr)
+    if re.search(r'(?im)(?:command not found|no module named|runner is unavailable|aborted|interrupted)', clean_text):
+        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+    if not go_json and re.search(r'(?m)^\s*(?:FAIL:|FAILED(?:\s|:|$)|ERROR:|FAIL\s+)', clean_text):
+        return 'failed', 'verifier_empty_or_aborted', 'command_failed'
 
     if parsed[0] == 'pytest':
-        from onecode.kernel.native_pytest import pytest_completion_counts
+        from onecode.kernel.native_pytest import pytest_completion_details
 
-        counts = pytest_completion_counts(stdout, stderr, code, completion_token)
-    else:
-        counts = _parse_test_assertion_counts(tuple(command), stdout, stderr, code)
+        details = pytest_completion_details(stdout, stderr, code, completion_token)
+        if details is None or details[1] == 0:
+            return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+        passed, selected, skipped, failed = details
+        if failed > 0:
+            return 'failed', 'verifier_failed', 'command_failed'
+        if effective_allow_skipped:
+            if passed > 0 and passed + skipped == selected:
+                return 'passed', None, None
+            return 'failed', 'verifier_incomplete_tests', 'command_failed'
+        if passed != selected:
+            return 'failed', 'verifier_incomplete_tests', 'command_failed'
+        return 'passed', None, None
+
+    counts = _parse_test_assertion_counts(tuple(command), stdout, stderr, code)
     if counts is None or counts[1] == 0:
         return 'failed', 'verifier_empty_or_aborted', 'command_failed'
+    if effective_allow_skipped:
+        if counts[0] <= 0:
+            return 'failed', 'verifier_incomplete_tests', 'command_failed'
+        return 'passed', None, None
     if counts[0] != counts[1]:
         return 'failed', 'verifier_incomplete_tests', 'command_failed'
     return 'passed', None, None

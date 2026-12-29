@@ -45,6 +45,18 @@ from onecode.kernel.wal import (
 )
 
 
+def _is_non_certifying_verifier_result(verifier: dict) -> bool:
+    """Syntax-only checks can block delivery on failure, never certify it."""
+    if verifier.get("evidence_origin") == "syntax_check_only":
+        return True
+    if verifier.get("id") == "python-compileall":
+        return True
+    command = verifier.get("command")
+    if isinstance(command, list):
+        return any(command[i : i + 2] == ["-m", "compileall"] for i in range(1, len(command) - 1))
+    return False
+
+
 def verification_state(ledger: dict) -> bool | None:
     """Read whether an executed verification gate passed.
 
@@ -66,13 +78,11 @@ def verification_state(ledger: dict) -> bool | None:
     if required:
         if any(item.get("status") == "failed" and not is_ungraded_verifier_result(item) for item in required):
             return False
-        return True if all(
-            item.get("status") == "passed" and not is_ungraded_verifier_result(item)
-            for item in required
-        ) else None
-    # Only an actual pass is evidence. A verifier that was skipped collected
-    # nothing, and "ran 0 tests" must not read as "the tests passed".
-    if any(item.get("status") == "passed" for item in graded):
+        if all(item.get("status") == "passed" and not is_ungraded_verifier_result(item) for item in required):
+            return True if any(not _is_non_certifying_verifier_result(item) for item in required) else None
+        return None
+    # Only an actual pass from a test verifier is certifying evidence.
+    if any(item.get("status") == "passed" and not _is_non_certifying_verifier_result(item) for item in graded):
         return True
     return None
 

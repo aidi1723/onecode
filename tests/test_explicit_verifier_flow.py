@@ -143,7 +143,7 @@ class ExplicitVerifierFlowTests(unittest.TestCase):
         spec = VerifierSpec("compile", [sys.executable, "-m", "compileall", "src", "tests"], ".", 6000)
         result = self.run_classic(Plans((2,)), specs=(spec,), attempts=0)
         self.assertEqual(result["status"], "completed", result.get("reason"))
-        self.assertEqual(result["delivery_status"], "deliverable")
+        self.assertEqual(result["delivery_status"], "unverified")
         self.assertEqual([item["id"] for item in result["verifier_results"]], ["compile"])
 
     def test_empty_selection_and_missing_sandbox_do_not_certify_delivery(self):

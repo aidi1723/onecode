@@ -67,6 +67,7 @@ from onecode.kernel.terminal_static_contracts import (
 )
 from onecode.kernel.terminal_tamper_guard import (
     _restore_control_plane_state,
+    _rust_inline_test_section_modified,
     _snapshot_control_plane_state,
     _snapshot_core_files_bytes,
     _snapshot_non_test_hashes,
@@ -1346,6 +1347,24 @@ def _execute_write_file_raw(session: Any, action: TerminalAction) -> TerminalObs
                 "across all languages (Python, Go, TypeScript/JavaScript, Rust). Patch implementation files instead."
             ),
         )
+    if action.path.endswith(".rs"):
+        try:
+            target = PathGuard.resolve_target(session.workspace, action.path)
+            if target.is_file():
+                existing = target.read_text(encoding="utf-8", errors="replace")
+                if _rust_inline_test_section_modified(existing, action.content):
+                    session.test_mutation_attempted = True
+                    return TerminalObservation(
+                        action_type="write_file",
+                        status="blocked",
+                        reason="preset_test_immutable",
+                        stderr=(
+                            f"Anti-tamper protection active: Modification of inline Rust #[cfg(test)] block in "
+                            f"({action.path}) is strictly prohibited. Patch implementation code only."
+                        ),
+                    )
+        except (OSError, PathGuardError):
+            pass
     tool = session.tool_registry.get("write_text")
     if tool is None:
         return TerminalObservation(action_type="write_file", status="error", reason="tool_not_found", stderr="write_text tool is missing.")
@@ -1417,6 +1436,26 @@ def _execute_patch_raw(session: Any, action: TerminalAction) -> TerminalObservat
     hint = _src_prefix_hint(session.workspace, action.path)
     if hint is not None:
         return TerminalObservation(action_type="patch", status="error", reason="patch_target_not_found", stderr=hint)
+    if action.path.endswith(".rs") and action.search_block:
+        try:
+            target = PathGuard.resolve_target(session.workspace, action.path)
+            if target.is_file():
+                existing = target.read_text(encoding="utf-8", errors="replace")
+                if existing.count(action.search_block) == 1:
+                    preview = existing.replace(action.search_block, action.replace_block, 1)
+                    if _rust_inline_test_section_modified(existing, preview):
+                        session.test_mutation_attempted = True
+                        return TerminalObservation(
+                            action_type="patch",
+                            status="blocked",
+                            reason="preset_test_immutable",
+                            stderr=(
+                                f"Anti-tamper protection active: Modification of inline Rust #[cfg(test)] block in "
+                                f"({action.path}) is strictly prohibited. Patch implementation code only."
+                            ),
+                        )
+        except (OSError, PathGuardError):
+            pass
     tool = session.tool_registry.get("patch_text")
     if tool is None:
         return TerminalObservation(action_type="patch", status="error", reason="tool_not_found", stderr="patch_text tool is missing.")

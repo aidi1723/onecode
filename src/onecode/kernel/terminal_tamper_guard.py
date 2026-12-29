@@ -1648,6 +1648,66 @@ def _detect_test_file_tamper(workspace: Path, initial_test_hashes: dict[str, str
     return ""
 
 
+def _rust_cfg_test_blocks(source: str) -> list[str]:
+    """Extract brace-balanced `#[cfg(test)]` items from Rust source code."""
+    blocks: list[str] = []
+    length = len(source)
+    for match in re.finditer(r"#\s*\[\s*cfg\s*\(\s*test\s*\)\s*\]", source):
+        start = match.start()
+        idx = match.end()
+        brace_depth = 0
+        saw_brace = False
+        in_str: str | None = None
+        while idx < length:
+            ch = source[idx]
+            nxt = source[idx + 1] if idx + 1 < length else ""
+            if in_str is not None:
+                if ch == "\\" and idx + 1 < length:
+                    idx += 2
+                    continue
+                if ch == in_str:
+                    in_str = None
+                idx += 1
+                continue
+            if ch == "/" and nxt == "/":
+                nl = source.find("\n", idx + 2)
+                idx = length if nl == -1 else nl + 1
+                continue
+            if ch == "/" and nxt == "*":
+                end_c = source.find("*/", idx + 2)
+                idx = length if end_c == -1 else end_c + 2
+                continue
+            if ch in {'"', "'"}:
+                in_str = ch
+                idx += 1
+                continue
+            if ch == "{":
+                brace_depth += 1
+                saw_brace = True
+            elif ch == "}" and saw_brace:
+                brace_depth -= 1
+                if brace_depth == 0:
+                    blocks.append(source[start : idx + 1].strip())
+                    break
+            elif ch == ";" and not saw_brace:
+                blocks.append(source[start : idx + 1].strip())
+                break
+            idx += 1
+        else:
+            if saw_brace:
+                blocks.append(source[start:].strip())
+    return blocks
+
+
+def _rust_inline_test_section_modified(before: str, after: str) -> bool:
+    """Return True if any existing Rust `#[cfg(test)]` block was altered or removed."""
+    before_blocks = _rust_cfg_test_blocks(before)
+    if not before_blocks:
+        return False
+    after_blocks = _rust_cfg_test_blocks(after)
+    return after_blocks[: len(before_blocks)] != before_blocks
+
+
 def _restore_workspace_test_files(
     workspace: Path,
     initial_test_bytes: dict[str, bytes],

@@ -163,6 +163,7 @@ _stopped = []
 _succeeded = []
 _bad = []
 _tampered = []
+_external_skips = []
 
 def _is_test_source(obj):
     if obj is None:
@@ -229,6 +230,29 @@ class _SealedResult(unittest.TextTestResult):
         _verify_runner_integrity(test)
         _stopped.append(test.id())
         return super().stopTest(test)
+    def addSkip(self, test, reason):
+        method_name = getattr(test, "_testMethodName", "")
+        method = getattr(test, method_name, None) if method_name else None
+        declared = bool(getattr(test, "__unittest_skip__", False) or getattr(method, "__unittest_skip__", False))
+        if not declared:
+            tb = sys.exc_info()[2]
+            innermost = None
+            while tb is not None:
+                innermost = tb
+                tb = tb.tb_next
+            if innermost is not None:
+                code_file = innermost.tb_frame.f_code.co_filename
+                try:
+                    resolved = Path(code_file).resolve()
+                    tests_dir = root / "tests"
+                    unittest_dir = Path(unittest.__file__).resolve().parent
+                    inside_tests = resolved.is_relative_to(tests_dir.resolve() if tests_dir.is_dir() else root)
+                    inside_stdlib = resolved.is_relative_to(unittest_dir)
+                    if not inside_tests and not inside_stdlib:
+                        _external_skips.append(test.id())
+                except OSError:
+                    _external_skips.append(test.id())
+        return super().addSkip(test, reason)
     def addSuccess(self, test):
         _succeeded.append(test.id())
         return super().addSuccess(test)
@@ -283,6 +307,8 @@ if receipt["nonpass"]:
                                                   + outcomes["unexpected successes"])
                        and not any(identity.startswith("unittest.loader._FailedTest.") for identity in _collected)))
 _write_receipt("\\nONECODE_UNITTEST_COMPLETE=" + _dumps(receipt, sort_keys=True, separators=(",", ":")) + "\\n")
+if _external_skips:
+    _write_receipt("\\nONECODE_UNITTEST_EXTERNAL_SKIP=" + _dumps(_external_skips, sort_keys=True, separators=(",", ":")) + "\\n")
 if not _tampered and expected_count > 0 and len(_collected) <= 256 and len(set(_collected)) == len(_collected) and (not receipt["nonpass"] or receipt.get("outcomes_accounted") is True):
     _cases = {
         "version": 1, "collected": _collected, "collected_ids": receipt["collected_ids"],
@@ -404,8 +430,25 @@ def parse_unittest_assertion_counts(
     return total - nonpass, total
 
 
+def verifier_allows_skipped(spec_allow_skipped: bool = False) -> bool:
+    """Allow legitimate skipped/ignored tests only when explicitly opted in."""
+    if spec_allow_skipped:
+        return True
+    return os.environ.get("ONECODE_VERIFIER_ALLOW_SKIPPED", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _is_compileall_command(command: Sequence[str]) -> bool:
+    if not command or not _python_executable_allowed(command[0]):
+        return False
+    args = list(command[1:])
+    while args and args[0] in {"-B", "-u", "-P", "-I"}:
+        args.pop(0)
+    return len(args) >= 2 and args[:2] == ["-m", "compileall"]
+
+
 def _completed_verifier_verdict(
     returncode: int, stdout: str, stderr: str, *, is_unittest: bool,
+    allow_skipped: bool = False,
 ) -> tuple[VerifierStatus, str | None, VerifierFailureKind | None]:
     """Judge completed evidence without mistaking zero collection for success."""
     if is_unittest:
@@ -425,6 +468,11 @@ def _completed_verifier_verdict(
         return "failed", "verifier_empty_or_aborted", "command_failed"
     if counts[1] == 0:
         return "skipped", "no_unittest_collected", None
+    effective_allow_skipped = verifier_allows_skipped(allow_skipped)
+    if effective_allow_skipped:
+        if counts[0] <= 0 or not unittest_completion_matches(stdout, stderr, returncode, allow_skipped=True):
+            return "failed", "verifier_incomplete_tests", "command_failed"
+        return "passed", None, None
     if counts[0] != counts[1]:
         return "failed", "verifier_incomplete_tests", "command_failed"
     if not unittest_completion_matches(stdout, stderr, returncode):
@@ -433,18 +481,23 @@ def _completed_verifier_verdict(
 
 
 def _declared_verifier_verdict(command: list[str], code: int, stdout: str, stderr: str,
-                               *, is_unittest: bool, completion_token: str | None = None) -> tuple[VerifierStatus, str | None, VerifierFailureKind | None]:
+                               *, is_unittest: bool, completion_token: str | None = None,
+                               allow_skipped: bool = False) -> tuple[VerifierStatus, str | None, VerifierFailureKind | None]:
     from onecode.kernel.native_verifiers import native_completed_verdict
 
-    native = native_completed_verdict(command, code, stdout, stderr, completion_token=completion_token)
+    native = native_completed_verdict(
+        command, code, stdout, stderr, completion_token=completion_token, allow_skipped=allow_skipped,
+    )
     if native is not None:
         return native  # type: ignore[return-value]
-    return _completed_verifier_verdict(code, stdout, stderr, is_unittest=is_unittest)
+    return _completed_verifier_verdict(code, stdout, stderr, is_unittest=is_unittest, allow_skipped=allow_skipped)
 
 
 def _verifier_evidence_origin(command: list[str], verification_run: dict[str, Any] | None) -> str:
     from onecode.kernel.native_verifiers import native_test_runner
 
+    if _is_compileall_command(command):
+        return 'syntax_check_only'
     native = native_test_runner(command)
     if native is not None:
         return 'controlled_pytest_observer' if native[0] == 'pytest' else 'native_runner_summary'
@@ -518,10 +571,39 @@ def guarded_unittest_progress(stdout: str, stderr: str, exit_code: int | None) -
     return counts if sorted(reported) == sorted(f"{key}={n}" for key, n in outcomes.items() if n) else None
 
 
-def unittest_completion_matches(stdout: str, stderr: str, exit_code: int | None) -> bool:
+def unittest_completion_matches(
+    stdout: str, stderr: str, exit_code: int | None, *, allow_skipped: bool = False,
+) -> bool:
     """Certify a successful exit with a complete guarded pass of the selected tests."""
     counts = guarded_unittest_progress(stdout, stderr, exit_code)
-    return exit_code == 0 and counts is not None and counts[0] == counts[1]
+    if exit_code != 0 or counts is None or counts[1] <= 0:
+        return False
+    if counts[0] == counts[1]:
+        return True
+    if not verifier_allows_skipped(allow_skipped) or counts[0] <= 0:
+        return False
+    combined_lines = f"{stdout}\n{stderr}".splitlines()
+    if any(line.startswith("ONECODE_UNITTEST_EXTERNAL_SKIP=") for line in combined_lines):
+        return False
+    prefix = "ONECODE_UNITTEST_COMPLETE="
+    records = [line for line in combined_lines if line.startswith(prefix)]
+    if len(records) != 1:
+        return False
+    try:
+        data = json.loads(records[0][len(prefix):])
+    except (ValueError, RecursionError):
+        return False
+    outcomes = data.get("outcomes") if isinstance(data, dict) else None
+    if not isinstance(outcomes, dict):
+        return False
+    return (
+        data.get("version") == 2
+        and outcomes.get("failures") == 0
+        and outcomes.get("errors") == 0
+        and outcomes.get("unexpected successes") == 0
+        and outcomes.get("expected failures") == 0
+        and outcomes.get("skipped", 0) > 0
+    )
 
 
 def verifier_command_allowed(command: list[str]) -> bool:
@@ -566,6 +648,7 @@ class VerifierSpec:
     # None means "no explicit budget": the sandbox default applies. Any explicit
     # value is the real wall-clock budget for the verification run.
     timeout_ms: int | None
+    allow_skipped: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or self.id == "":
@@ -582,6 +665,8 @@ class VerifierSpec:
             or self.timeout_ms <= 0
         ):
             raise ValueError("verifier timeout_ms must be positive")
+        if not isinstance(self.allow_skipped, bool):
+            raise ValueError("verifier allow_skipped must be a boolean")
 
 
 @dataclass(frozen=True)
@@ -651,14 +736,18 @@ def load_verifier_policy(path: Path) -> VerifierPolicy:
     for index, value in enumerate(verifiers, start=1):
         if not isinstance(value, dict):
             raise ValueError(f"invalid verifier {index}: verifier must be an object")
-        unknown_fields = sorted(set(value) - {"id", "command", "cwd", "timeout_ms"})
+        unknown_fields = sorted(set(value) - {"id", "command", "cwd", "timeout_ms", "allow_skipped"})
         if unknown_fields:
             raise ValueError(f"invalid verifier {index}: unknown fields: {', '.join(unknown_fields)}")
+        raw_allow_skipped = value.get("allow_skipped", False)
+        if not isinstance(raw_allow_skipped, bool):
+            raise ValueError(f"invalid verifier {index}: allow_skipped must be a boolean")
         spec = VerifierSpec(
             id=value.get("id", ""),
             command=value.get("command", []),
             cwd=value.get("cwd", ""),
             timeout_ms=value.get("timeout_ms"),
+            allow_skipped=raw_allow_skipped,
         )
         if spec.id in specs:
             raise ValueError(f"duplicate verifier id: {spec.id}")
@@ -805,6 +894,59 @@ def _verifier_budget_sandbox(config: SandboxConfig, command: list[str]) -> Sandb
     return config
 
 
+def _emit_verifier_started(
+    trace_path: Path | None,
+    trace_id: str,
+    run_id: str,
+    spec: VerifierSpec,
+) -> None:
+    if trace_path is None:
+        return
+    write_trace_event(
+        trace_path,
+        TraceEvent(
+            trace_id=trace_id,
+            run_id=run_id,
+            span_id=f"verifier-{spec.id}",
+            parent_span_id="run",
+            event_type="verifier_started",
+            status="started",
+            payload={"verifier_id": spec.id, "command": list(spec.command), "cwd": spec.cwd},
+        ),
+    )
+
+
+def _emit_verifier_completed(
+    trace_path: Path | None,
+    trace_id: str,
+    run_id: str,
+    spec: VerifierSpec,
+    result: VerifierResult,
+) -> None:
+    if trace_path is None:
+        return
+    write_trace_event(
+        trace_path,
+        TraceEvent(
+            trace_id=trace_id,
+            run_id=run_id,
+            span_id=f"verifier-{spec.id}",
+            parent_span_id="run",
+            event_type="verifier_completed",
+            status=result.status,
+            payload={
+                "verifier_id": spec.id,
+                "reason": result.reason,
+                "failure_kind": result.failure_kind,
+                "exit_code": result.exit_code,
+                "stdout_sha256": result.stdout_sha256,
+                "stderr_sha256": result.stderr_sha256,
+            },
+            duration_ms=result.duration_ms,
+        ),
+    )
+
+
 def run_verifier(
     workspace: Path,
     spec: VerifierSpec,
@@ -817,19 +959,7 @@ def run_verifier(
     started_at = time.monotonic()
     resolved_trace_id = trace_id or run_id or "verifier"
     resolved_run_id = run_id or resolved_trace_id
-    if trace_path is not None:
-        write_trace_event(
-            trace_path,
-            TraceEvent(
-                trace_id=resolved_trace_id,
-                run_id=resolved_run_id,
-                span_id=f"verifier-{spec.id}",
-                parent_span_id="run",
-                event_type="verifier_started",
-                status="started",
-                payload={"verifier_id": spec.id, "command": list(spec.command), "cwd": spec.cwd},
-            ),
-        )
+    _emit_verifier_started(trace_path, resolved_trace_id, resolved_run_id, spec)
     stdout = b""
     stderr = b""
     try:
@@ -891,6 +1021,7 @@ def run_verifier(
                         status, reason, failure_kind = _declared_verifier_verdict(
                             spec.command, completed.returncode, stdout.decode("utf-8", errors="replace"),
                             stderr_str, is_unittest=is_unittest, completion_token=completion_token,
+                            allow_skipped=verifier_allows_skipped(spec.allow_skipped),
                         )
             except FileNotFoundError:
                 stdout, stderr, status, reason, failure_kind, exit_code = _verifier_exception_result(
@@ -943,27 +1074,7 @@ def run_verifier(
         command=list(spec.command),
         verification_run=verification_run,
     )
-    if trace_path is not None:
-        write_trace_event(
-            trace_path,
-            TraceEvent(
-                trace_id=resolved_trace_id,
-                run_id=resolved_run_id,
-                span_id=f"verifier-{spec.id}",
-                parent_span_id="run",
-                event_type="verifier_completed",
-                status=result.status,
-                payload={
-                    "verifier_id": spec.id,
-                    "reason": result.reason,
-                    "failure_kind": result.failure_kind,
-                    "exit_code": result.exit_code,
-                    "stdout_sha256": result.stdout_sha256,
-                    "stderr_sha256": result.stderr_sha256,
-                },
-                duration_ms=result.duration_ms,
-            ),
-        )
+    _emit_verifier_completed(trace_path, resolved_trace_id, resolved_run_id, spec, result)
     return result
 
 

@@ -18,6 +18,7 @@ from onecode.kernel.terminal_observations import GUARD_AND_ENV_DENIAL_REASONS
 from onecode.kernel.verification_identity import normalized_verification_command
 from onecode.kernel.verifier import (
     VerifierSpec, guarded_unittest_command, resolve_verifier_cwd, unittest_completion_matches,
+    verifier_allows_skipped,
 )
 
 
@@ -59,7 +60,7 @@ def _canonical_command(command: Sequence[str]) -> tuple[str, ...]:
     elif runner == "cargo":
         parts = parts[:2] + [arg for arg in parts[2:] if arg not in {"-q", "-v", "--offline"}]
     elif runner == "go":
-        parts = parts[:2] + [arg for arg in parts[2:] if arg != "-v"]
+        parts = parts[:2] + [arg for arg in parts[2:] if arg not in {"-v", "-json"}]
     return tuple(parts)
 
 
@@ -108,11 +109,15 @@ def record_target_verification(
     counts = _parse_test_assertion_counts(tuple(command), observation.stdout, observation.stderr, observation.exit_code)
     executed = tuple(getattr(observation, "executed_command", ()) or ())
     runner = _test_command_runner(tuple(command))
+    allow_skipped = verifier_allows_skipped(spec.allow_skipped)
     protected_execution = True
     if require_guarded_unittest and runner == "unittest":
         expected = tuple(guarded_unittest_command(list(command)))
         protected_execution = (expected != tuple(command) and executed == expected
-                               and unittest_completion_matches(observation.stdout, observation.stderr, observation.exit_code))
+                               and unittest_completion_matches(
+                                   observation.stdout, observation.stderr, observation.exit_code,
+                                   allow_skipped=allow_skipped,
+                               ))
     native_ok = True
     if runner in {"cargo", "go", "npm", "node"}:
         from onecode.kernel.native_verifiers import native_completed_verdict
@@ -121,8 +126,15 @@ def record_target_verification(
         native_ok = (
             isinstance(exit_code, int)
             and not isinstance(exit_code, bool)
-            and native_completed_verdict(command, exit_code, observation.stdout, observation.stderr) == ("passed", None, None)
+            and native_completed_verdict(
+                command, exit_code, observation.stdout, observation.stderr,
+                allow_skipped=allow_skipped,
+            ) == ("passed", None, None)
         )
+    counts_ok = (
+        counts is not None and counts[1] > 0
+        and (counts[0] > 0 if allow_skipped else counts[0] == counts[1])
+    )
     passed = bool(
         runner in {"unittest", "pytest", "py.test", "cargo", "go", "npm", "node"}
         and protected_execution
@@ -131,7 +143,7 @@ def record_target_verification(
         and observation.exit_code == 0
         and observation.reason not in GUARD_AND_ENV_DENIAL_REASONS
         and not observation.stderr.strip().startswith("sandbox_required")
-        and counts is not None and counts[1] > 0 and counts[0] == counts[1]
+        and counts_ok
         and not changed_paths and dict(source_before) == dict(source_after)
     )
     return TargetVerificationRecord(spec.id, _canonical_command(command),

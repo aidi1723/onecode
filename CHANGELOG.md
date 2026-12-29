@@ -1,5 +1,27 @@
 # Changelog
 
+## [1.9.6] - 2026-12-29
+
+### Fixed & Hardened
+- **Mixed Approval Plan Preservation (`model_planning.py`)**:
+  - Updated `execution_plan_from_model_plan()` so `assets` and `patches` are no longer silently dropped when `execution_plan.steps` also includes `run_command` or `git_commit`. Deduplicated already-materialized operations, generated collision-free step IDs, and wired dependencies in `readonly -> assets -> patches -> mutating` order; updated `requested_count` in `_execute_model_plan_locked()` to reflect `compiled_plan.steps`.
+- **Syntax-Only Check Certification Boundary (`verifier.py`, `run_inspection.py`)**:
+  - Marked `python -m compileall` runs with `evidence_origin="syntax_check_only"`. Failing syntax checks still block delivery (`blocked`), while passing syntax checks alone remain `unverified` and only real test verifiers can certify `delivery_status="deliverable"`.
+- **Multi-Language Verifier Reliability (`native_pytest.py`, `native_verifiers.py`, `runner_counts.py`, `verifier.py`, `terminal_verification.py`)**:
+  - Scoped `PYTEST_GUARD` with `--confcutdir=<tests>` when no workspace-root `conftest.py` exists and all targets lie inside `tests/`, allowing immutable `tests/**/conftest.py` fixtures while keeping root `conftest.py` blocked; emitted `skipped` and `failed` counts in `ONECODE_PYTEST_COMPLETION`.
+  - Switched `guarded_go_test_command()` to inject `-json` (and normalized `-json` in `_canonical_command()`) so multi-package Go modules with duplicate test names pass reliably; added per-package block parsing for explicit `go test -v` output.
+  - Added explicit `allow_skipped: bool = False` support on `VerifierSpec`, verifier policy JSON, and `ONECODE_VERIFIER_ALLOW_SKIPPED=1` (strict mode remains default), requiring `passed > 0 && failed == 0`. Added `ONECODE_UNITTEST_EXTERNAL_SKIP=` receipt detection in `UNITTEST_GUARD` so dynamic `SkipTest` raised outside `tests/` is still rejected even when `allow_skipped=True`.
+  - Stripped ANSI escape codes before native runner count parsing (fixing colored Vitest/Mocha summaries) and anchored text `FAIL`/`ERROR` detection to line starts (bypassing raw text scan for valid `go test -json` streams) so normal application `ERROR:` logs inside passing tests do not cause false failures.
+- **Sandbox, Verifier Input & Polyglot Test Protection (`sandbox.py`, `verifier_inputs.py`, `preset_tests.py`, `terminal_tamper_guard.py`, `terminal_actions.py`, `terminal_batch_actions.py`)**:
+  - Excluded `.cargo`, `.pnpm-store`, `.next`, `.nuxt`, `.turbo`, `.cache`, and Rust root `target/` from `snapshot_verifier_inputs()`, and included the offending relative path in symlink/hardlink rejection errors without relaxing security checks.
+  - Added executable `/tmp/cargo-build:rw,exec,nosuid,nodev,size=128m` tmpfs with `CARGO_HOME=/tmp/cargo-build/cargo` and `TMPDIR=/tmp/cargo-build` for Rust workspaces; switched `run_sandbox_smoke()` to a portable POSIX `/bin/sh -c` probe so non-Python images (e.g. `node:20-slim`) pass smoke checks.
+  - Extended Docker read-only test directory mounts to include `test/` and `__tests__/`, extended `preset_test_hashes()` to cover polyglot test suffixes under `tests/`, and added brace-balanced Rust `#[cfg(test)]` anti-tamper guards for single and atomic multi-hunk writes/patches.
+- **Secret Redaction, Standalone Serve CLI, Launcher & Docs (`execution_tools.py`, `web/api_handlers.py`, `web/api.py`, `cli_commands/local_interfaces.py`, `shell_launcher.py`, `README.md`)**:
+  - Added fallback endpoint API keys (from both `config.json` and `ONECODE_FALLBACK_ENDPOINTS`) to `_sensitive_environment_values()` and wrapped direct chat `ModelProviderError` responses in `redact_sensitive_text()`.
+  - Added `--agent-mode` and `--approval-mode` flags to `onecode serve` with a startup hint when running `terminal` + `strict`; relaxed LibreChat launcher npm check to `npm >= 10`; supported optional `workspace` parameter in `POST /v1/onecode/audit-self` (defaulting to `Path.cwd()`).
+  - Adjusted inline math spacing/formatting in `README.md` so GitHub KaTeX renders all formulas cleanly.
+- **Tests**: Added `tests/test_v196_delivery_closure.py`; updated `tests/test_audit_fixes.py`, `tests/test_explicit_verifier_flow.py`, and `tests/test_version.py`.
+
 ## [1.9.5] - 2026-12-26
 
 ### Fixed & Hardened

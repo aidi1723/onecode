@@ -67,12 +67,12 @@ def _sandbox_path(config: SandboxConfig) -> str:
 
 def _sandbox_runtime_env_pairs(config: SandboxConfig) -> list[str]:
     cpu_n = _sandbox_cpu_count_str(config.cpus)
+    is_rust = (config.workspace / "Cargo.toml").is_file()
     pairs = [
         "HOME=/tmp",
-        "TMPDIR=/tmp",
+        "TMPDIR=/tmp/cargo-build" if is_rust else "TMPDIR=/tmp",
         "XDG_CACHE_HOME=/tmp/.cache",
         "NPM_CONFIG_CACHE=/tmp/.npm",
-        "CARGO_HOME=/tmp/.cargo",
         f"OMP_NUM_THREADS={cpu_n}",
         f"OPENBLAS_NUM_THREADS={cpu_n}",
         f"RAYON_NUM_THREADS={cpu_n}",
@@ -80,6 +80,8 @@ def _sandbox_runtime_env_pairs(config: SandboxConfig) -> list[str]:
         f"GOMAXPROCS={cpu_n}",
         f"PYTHON_CPU_COUNT={cpu_n}",
     ]
+    if is_rust:
+        pairs.append("CARGO_HOME=/tmp/cargo-build/cargo")
     if (config.workspace / "go.mod").is_file():
         pairs.extend(["GOTMPDIR=/tmp/go-build", "GOCACHE=/tmp/go-build/cache"])
     return pairs
@@ -169,6 +171,8 @@ def build_docker_command(config: SandboxConfig, command: Sequence[str], name: st
     ])
     if (config.workspace / "go.mod").is_file():
         docker_command.extend(["--tmpfs", "/tmp/go-build:rw,exec,nosuid,nodev,size=128m"])
+    if (config.workspace / "Cargo.toml").is_file():
+        docker_command.extend(["--tmpfs", "/tmp/cargo-build:rw,exec,nosuid,nodev,size=128m"])
     docker_command.extend([
         "--env",
         f"PATH={_sandbox_path(config)}",
@@ -198,7 +202,7 @@ def build_docker_command(config: SandboxConfig, command: Sequence[str], name: st
         "--mount",
         f"type=bind,src={config.workspace.as_posix()},dst=/workspace{ws_mount_suffix}",
     ]
-    for protected_name in (".git", ".github", ".onecode", "tests"):
+    for protected_name in (".git", ".github", ".onecode", "tests", "test", "__tests__"):
         source = config.workspace / protected_name
         if source.is_dir():
             mounts.extend(
@@ -667,13 +671,9 @@ def run_sandbox_smoke(
     expected_marker = f"ok-{nonce}\n"
     marker = config.workspace / marker_name
     command = [
-        "python",
+        "/bin/sh",
         "-c",
-        (
-            f"from pathlib import Path; "
-            f"Path({marker_name!r}).write_text({expected_marker!r}); "
-            f"print(Path('/workspace').exists())"
-        ),
+        f"printf '%s\\n' 'ok-{nonce}' > '/workspace/{marker_name}' && [ -d /workspace ] && printf 'True\\n'",
     ]
     try:
         completed = run_in_sandbox(config, command)

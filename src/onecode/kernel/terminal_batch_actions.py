@@ -550,6 +550,31 @@ def execute_atomic_multi_patch(
                 stderr=f"Atomic multi-patch rolled back at hunk {k + 1}/{len(hunks)} ('{p}'): {ex}{rb_note}",
             )
 
+    from onecode.kernel.terminal_tamper_guard import _rust_inline_test_section_modified
+
+    for rel in ordered_rels:
+        if not rel.endswith(".rs"):
+            continue
+        before_raw = pre_bytes.get(rel)
+        if before_raw is None:
+            continue
+        target_rs = root / rel
+        if not target_rs.is_file():
+            continue
+        after_text = target_rs.read_text(encoding="utf-8", errors="replace")
+        if _rust_inline_test_section_modified(before_raw.decode("utf-8", errors="replace"), after_text):
+            _restore_pre_transaction_bytes(session, pre_bytes, pre_modes, created_dirs)
+            session.test_mutation_attempted = True
+            return obs_factory(
+                action_type="patch",
+                status="blocked",
+                reason="preset_test_immutable",
+                stderr=(
+                    f"Anti-tamper protection active: Modification of inline Rust #[cfg(test)] block in "
+                    f"({rel}) is strictly prohibited. Patch implementation code only."
+                ),
+            )
+
     extra_notes: list[str] = []
     for rel in ordered_rels:
         _refresh_signature_drift(session, rel)
