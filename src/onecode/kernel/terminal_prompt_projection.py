@@ -20,6 +20,7 @@ from onecode.kernel.terminal_observations import (
     is_governance_enabled,
     is_inspection_command as _is_inspection_command,
     is_masked_failing_pipeline_observation,
+    is_preflight_denial_observation,
     is_substantive_execution_failure,
     is_unavailable_pytest_observation,
     iter_workspace_impl_files,
@@ -583,8 +584,8 @@ def _post_edit_operation_failures(steps: Sequence[Any]) -> list[Any]:
             if obs.status == "ok" and obs.exit_code == 0:
                 successful_commands.append(step)
             continue
-        unavailable = (obs.reason in {"sandbox_required", "tool_not_found",
-                                     "scope_violation", "approval_required", "approval_denied"}
+        unavailable = (is_preflight_denial_observation(step)
+                       or obs.reason in {"sandbox_required", "tool_not_found"}
                        or (obs.reason == "command_execution_error" and not getattr(obs, "command_attempted", False))
                        or obs.stderr.strip().startswith("sandbox_required")
                        or (obs.exit_code in {4, 5} and _test_command_runner(logical) is not None))
@@ -598,8 +599,7 @@ def _post_edit_operation_failures(steps: Sequence[Any]) -> list[Any]:
             if (
                 step.action.action_type == "command"
                 and not observed_mutation_paths(fields)
-                and bool(successful_commands)
-                and _is_inline_python_syntax_error(step, logical)
+                and _is_clearable_inline_python_probe_error(step, logical, successful_commands)
             ):
                 continue
             unresolved.append(step)
@@ -1182,6 +1182,69 @@ def _is_tautological_assert_node(node: Any, *, bound_constants: frozenset[str] =
     ):
         return True
     return _is_constant_ast_expr(test, bound_constants=bound_constants)
+
+def _is_clearable_inline_python_probe_error(
+    step: Any,
+    logical: tuple[str, ...],
+    successful_commands: Sequence[Any],
+) -> bool:
+    """Clear only narrow ad-hoc `python -c` probe self-errors after a real test run passes.
+
+    Assertions, TypeErrors (which can indicate broken signatures), and exceptions
+    raised inside workspace source modules remain blocking.
+    """
+    if not successful_commands:
+        return False
+    if _is_inline_python_syntax_error(step, logical):
+        return True
+    if not logical or not re.fullmatch(r"(?:python|pypy)(?:\d+(?:\.\d+)*)?(?:\.exe)?", Path(logical[0]).name.lower()):
+        return False
+    args = list(logical[1:])
+    while args and args[0] in {"-B", "-I", "-P", "-u"}:
+        args.pop(0)
+    if len(args) < 2 or args[0] != "-c":
+        return False
+    guard_markers = (
+        "ONECODE_PYTEST_COMPLETION",
+        "ONECODE_UNITTEST_COMPLETE",
+        "ONECODE_UNITTEST_EXTERNAL_SKIP",
+        "ONECODE_UNITTEST_CASES",
+    )
+    if any(marker in arg for arg in args[1:] for marker in guard_markers):
+        return False
+    obs = step.observation
+    if getattr(obs, "exit_code", None) != 1:
+        return False
+    has_passing_real_test = False
+    for later in successful_commands:
+        later_obs = later.observation
+        later_cmd = tuple(getattr(later_obs, "logical_command", ()) or later.action.command)
+        if _test_command_runner(later_cmd) is not None or _is_project_test_script_command(later_cmd):
+            has_passing_real_test = True
+            break
+    if not has_passing_real_test:
+        return False
+    stderr = str(getattr(obs, "stderr", "") or "")
+    if (
+        "During handling of the above exception" in stderr
+        or "The above exception was the direct cause" in stderr
+        or re.search(r"(?m)^AssertionError(?::|\s|$)", stderr)
+    ):
+        return False
+    file_refs = re.findall(r'File "([^"]+)"', stderr)
+    if not file_refs:
+        return False
+    if (
+        file_refs[0] == "<string>"
+        and "django.core.exceptions.ImproperlyConfigured:" in stderr
+        and "DJANGO_SETTINGS_MODULE" in stderr
+    ):
+        return True
+    last_line = next((ln.strip() for ln in reversed(stderr.splitlines()) if ln.strip()), "")
+    if file_refs[-1] == "<string>" and re.match(r"^(?:NameError|ModuleNotFoundError):", last_line):
+        return True
+    return False
+
 
 def _is_inline_python_syntax_error(step: Any, logical: tuple[str, ...]) -> bool:
     """True only for unexecuted compile-time SyntaxError/IndentationError in `python -c`."""

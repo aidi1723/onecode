@@ -1,5 +1,23 @@
 # Changelog
 
+## [1.9.11] - 2026-12-30
+
+### Fixed & Hardened
+- **Control-Plane Receipt Extraction & NDJSON-Safe Redaction (`execution_tools.py`, `terminal_actions.py`, `execution_engine.py`)**:
+  - Made raw internal guard receipt extraction (`ONECODE_PYTEST_COMPLETION=`, `ONECODE_UNITTEST_*=`) strictly opt-in (`include_control_receipts=False` default on `RunCommandTool.execute()`), restricted to verified `PYTEST_GUARD` / `UNITTEST_GUARD` invocations, validated as bounded JSON (`dict`/`list`, per-prefix byte caps, 16-line cap), and defensively stripped before persistence in `execute_step()`. Emitted secret-free `<prefix><invalid_receipt>` / `<prefix><overflow_receipt>` sentinels so forged or overflowing lines mixed with valid receipts still fail downstream `len(rows) != 1` checks.
+  - Added line-wise mixed JSON/NDJSON redaction (`_try_redact_ndjson_document`, `redact_strings=True`) so `go test -json` streams mixed with plain log lines remain valid JSONL while redacting secrets in both JSON strings and plain lines.
+  - Separated `stdout` and `stderr` pipes via `select.select` inside `_stream_host_command()` with incremental UTF-8 decoding (EOF flush) and partial `output`/`stderr` preservation on `subprocess.TimeoutExpired`, and populated structured `status="blocked"`, `reason`, and `command_attempted=False` on `_run_command()` preflight denials in `RunCommandTool.execute()`.
+- **Preflight Denial vs Post-Execution Tamper Separation (`terminal_observations.py`, `terminal_evidence.py`, `terminal_actions.py`, `terminal_loop.py`, `terminal_prompt_projection.py`)**:
+  - Added `PREFLIGHT_DENIAL_REASONS` and `is_preflight_denial_observation()` so unexecuted preflight blocks (`command_attempted=False, exit_code=None`) no longer deadlock `finish` as `failing_verification_tests`, and preserved `bool(res.get("command_attempted", True))` in `_execute_command_raw()`.
+  - Upgraded post-execution `control_plane_protected` and `workspace_destruction_detected` breaches to `status="halted"` with `command_attempted=True`, `session_action="halt"` for `workspace_destruction_detected`, and a sticky `_sticky_security_breach_observation()` guard inside `_handle_finish()`.
+  - Unified the duplicate `unavailable` reason subset in `terminal_prompt_projection.py` onto `is_preflight_denial_observation()`.
+- **Scoped Ephemeral `python -c` Probe Recovery (`terminal_prompt_projection.py`)**:
+  - Added `_is_clearable_inline_python_probe_error()` so compile-time `<string>` syntax errors, `<string>` `NameError`/`ModuleNotFoundError` (matched strictly on the last non-empty `stderr` line), and Django `ImproperlyConfigured` (`DJANGO_SETTINGS_MODULE`) probe errors clear once a real repository/target test runner subsequently passes — while rejecting chained exceptions, any `AssertionError` line, `TypeError`, workspace-frame exceptions, and any script containing `ONECODE_PYTEST_COMPLETION` / `ONECODE_UNITTEST_*` markers.
+- **SWE-bench Offline Git & Container Scoring Isolation (`scripts/swebench_adapter.py`, `src/onecode/benchmark.py`)**:
+  - Removed `--filter=blob:none` for newly created reference caches (retaining `_is_partial_clone()` shallow single-commit fallback for legacy blobless caches) and dissociated `--reference` clones (repack + remove `.git/objects/info/alternates` and promisor flags) so offline `--network none` containers run `git diff` cleanly.
+  - Ran `git -c safe.directory=/workspace apply` inside the evaluation container with `timeout=120` and POSIX `--user uid:gid`, enforced `not is_symlink()` and `resolve().is_relative_to(cwd_root)` during recursive `__pycache__` / `*.pyc` cleanup, and restored `astropy` extensions inside `evaluate_model_patch()`.
+- **Tests**: Added cross-layer integration and adversarial regression suite `tests/test_v1911_architecture_fixes.py` (13 tests).
+
 ## [1.9.10] - 2026-12-29
 
 ### Fixed & Hardened

@@ -262,6 +262,7 @@ from onecode.kernel.terminal_evidence import (  # noqa: F401
     _sandbox_unavailable,
     _session_result_payload,
     _step_momentum,
+    _sticky_security_breach_observation,
     _target_verification_passed,
     _undo_single_step_writes,
     _update_line_dynamics_state,
@@ -692,6 +693,8 @@ class TerminalSession:
         if self._test_command_policy.repeated_unproven:
             return TerminalObservation("finish", "halted", reason="repeated_unproven_test_command",
                                        stderr="The session stopped after repeated refusals involving protected tests.")
+        if (breach := _sticky_security_breach_observation(self)) is not None:
+            return breach
         current_hashes = _snapshot_non_test_hashes(self.workspace)
         current_changes = {rel for rel in set(current_hashes) | set(self._initial_source_hashes)
                            if current_hashes.get(rel) != self._initial_source_hashes.get(rel)

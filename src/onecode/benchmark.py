@@ -626,6 +626,19 @@ def evaluate_model_patch(
         if not version_file.is_file():
             version_file.parent.mkdir(parents=True, exist_ok=True)
             version_file.write_text('version = "4.3.dev0"\n', encoding="utf-8")
+        if sandbox_image and shutil.which("docker") is not None and (checkout / "astropy").is_dir():
+            subprocess.run(
+                [
+                    "docker", "run", "--rm", "--network", "none",
+                    "-v", f"{checkout.resolve().as_posix()}:/workspace",
+                    "-w", "/workspace",
+                    sandbox_image,
+                    "true",
+                ],
+                capture_output=True,
+                check=False,
+                timeout=180,
+            )
     python_bin = python
     if install:
         python_bin, install_reason = _install_checkout(checkout, str(repo), python, timeout_seconds)
@@ -638,7 +651,7 @@ def evaluate_model_patch(
     if before == 0:
         result["reason"] = "tests_already_passing"
         return result
-    if not _apply_text_patch(checkout, model_patch):
+    if not _apply_text_patch(checkout, model_patch, sandbox_image=effective_image):
         result["status"] = "unresolved"
         result["reason"] = "model_patch_failed"
         return result
@@ -663,8 +676,30 @@ def _clone_commit(repo: str, commit: str, dest: Path, reference: Path | None = N
         return "checkout_exists"
     url = repo if repo.startswith("/") or repo.startswith("file:") else f"https://github.com/{repo}.git"
     clone_cmd = ["git", "clone", "--no-checkout", url, str(dest)]
+    use_reference = False
     if reference is not None and reference.exists():
-        clone_cmd = ["git", "clone", "--filter=blob:none", "--no-checkout", "--reference", str(reference), url, str(dest)]
+        promisor = subprocess.run(
+            ["git", "config", "--get", "remote.origin.promisor"],
+            cwd=reference,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        use_reference = not (promisor.returncode == 0 and (promisor.stdout or "").strip().lower() == "true")
+    if use_reference and reference is not None:
+        clone_cmd = ["git", "clone", "--no-checkout", "--dissociate", "--reference", str(reference), url, str(dest)]
+    elif reference is not None and reference.exists() and commit:
+        dest.mkdir(parents=True, exist_ok=True)
+        for cmd, err_label in (
+            (["git", "init"], "clone_failed"),
+            (["git", "remote", "add", "origin", url], "clone_failed"),
+            (["git", "fetch", "--depth", "1", "origin", commit], "fetch_failed"),
+            (["git", "checkout", "--force", commit], "checkout_failed"),
+        ):
+            step = subprocess.run(cmd, cwd=dest, capture_output=True, text=True, timeout=600, check=False)
+            if step.returncode != 0:
+                return err_label
+        return None
     cloned = subprocess.run(
         clone_cmd,
         capture_output=True,
@@ -702,21 +737,55 @@ def _clone_commit(repo: str, commit: str, dest: Path, reference: Path | None = N
     )
     if checked_out.returncode != 0:
         return "checkout_failed"
+    alternates = dest / ".git" / "objects" / "info" / "alternates"
+    if alternates.is_file():
+        repack = subprocess.run(["git", "repack", "-a", "-d"], cwd=dest, capture_output=True, text=True, check=False)
+        if repack.returncode != 0:
+            return "repack_failed"
+        alternates.unlink(missing_ok=True)
+    for key in ("remote.origin.promisor", "remote.origin.partialclonefilter"):
+        subprocess.run(["git", "config", "--unset-all", key], cwd=dest, capture_output=True, check=False)
     return None
 
 
-def _apply_text_patch(repo: Path, patch: str) -> bool:
+def _apply_text_patch(repo: Path, patch: str, *, sandbox_image: str | None = None) -> bool:
     patch_path = repo / ".onecode-eval.patch"
     patch_path.write_text(patch if patch.endswith("\n") else patch + "\n", encoding="utf-8")
-    completed = subprocess.run(
-        ["git", "apply", "--whitespace=nowarn", str(patch_path.name)],
-        cwd=repo,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    patch_path.unlink(missing_ok=True)
-    return completed.returncode == 0
+    try:
+        if sandbox_image and shutil.which("docker") is not None:
+            user_flag = ["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") and hasattr(os, "getgid") else []
+            try:
+                completed = subprocess.run(
+                    [
+                        "docker", "run", "--rm", "--network", "none",
+                        *user_flag,
+                        "-v", f"{repo.resolve().as_posix()}:/workspace",
+                        "-w", "/workspace",
+                        sandbox_image,
+                        "git", "-c", "safe.directory=/workspace", "apply", "--whitespace=nowarn", str(patch_path.name),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=120,
+                    check=False,
+                )
+            except subprocess.TimeoutExpired:
+                return False
+            if completed.returncode == 0:
+                return True
+            # Fall back to host git apply only when git is absent in the image.
+            if "executable file not found" not in (completed.stderr or "").lower():
+                return False
+        completed = subprocess.run(
+            ["git", "apply", "--whitespace=nowarn", str(patch_path.name)],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return completed.returncode == 0
+    finally:
+        patch_path.unlink(missing_ok=True)
 
 
 def _install_checkout(repo: Path, repo_name: str, python: str, timeout_seconds: int) -> tuple[str, str | None]:
@@ -804,10 +873,23 @@ def _run_argv(
     timeout_seconds: int,
     sandbox_image: str | None = None,
 ) -> int:
-    cache = cwd / "__pycache__"
-    if cache.is_dir():
+    cwd_root = cwd.resolve()
+    for cache in cwd.rglob("__pycache__"):
+        if ".git" in cache.parts or cache.is_symlink() or not cache.is_dir():
+            continue
+        try:
+            if not cache.resolve().is_relative_to(cwd_root):
+                continue
+        except OSError:
+            continue
         for child in cache.glob("*.pyc"):
-            child.unlink()
+            if child.is_symlink():
+                continue
+            try:
+                if child.resolve().is_relative_to(cwd_root):
+                    child.unlink(missing_ok=True)
+            except OSError:
+                continue
     if sandbox_image and shutil.which("docker") is not None:
         container_py_path = "/workspace:/workspace/src" if (cwd / "src").is_dir() else "/workspace"
         cmd = [

@@ -118,6 +118,41 @@ def _prepare_repo_prerequisites(repo: str, root: Path) -> None:
         _restore_astropy_extensions(root)
 
 
+def _is_partial_clone(repo_dir: Path) -> bool:
+    checked = subprocess.run(
+        ["git", "config", "--get", "remote.origin.promisor"],
+        cwd=repo_dir,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    return checked.returncode == 0 and (checked.stdout or "").strip().lower() == "true"
+
+
+def _dissociate_reference_clone(repo_dir: Path, base_commit: str = "") -> None:
+    """Materialize objects locally and remove host alternates so offline containers can run git diff."""
+    alternates = repo_dir / ".git" / "objects" / "info" / "alternates"
+    if alternates.is_file():
+        repack = subprocess.run(
+            ["git", "repack", "-a", "-d"],
+            cwd=repo_dir,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if repack.returncode != 0:
+            raise RuntimeError(f"git repack failed for {repo_dir}: {(repack.stderr or '').strip()}")
+        alternates.unlink(missing_ok=True)
+    for key in ("remote.origin.promisor", "remote.origin.partialclonefilter"):
+        subprocess.run(
+            ["git", "config", "--unset-all", key],
+            cwd=repo_dir,
+            capture_output=True,
+            check=False,
+        )
+    del base_commit
+
+
 def _checkout_and_verify_base_commit(workspace_dir: Path, repo: str, base_commit: str) -> None:
     if not base_commit:
         return
@@ -183,7 +218,7 @@ def setup_swebench_workspace(
         _prepare_repo_prerequisites(repo, workspace_dir)
         return workspace_dir
 
-    # Check if a cached clone exists or initialize via blobless clone
+    # Check if a cached clone exists or initialize a full no-checkout cache
     if repo_cache_dir and repo:
         repo_name = repo.split("/")[-1]
         cached_repo = repo_cache_dir / repo_name
@@ -193,7 +228,6 @@ def setup_swebench_workspace(
                 [
                     "git",
                     "clone",
-                    "--filter=blob:none",
                     "--no-checkout",
                     f"https://github.com/{repo}.git",
                     str(cached_repo),
@@ -202,14 +236,27 @@ def setup_swebench_workspace(
                 check=False,
             )
         if (cached_repo / ".git").is_dir():
+            if base_commit and _is_partial_clone(cached_repo):
+                for cmd, label in (
+                    (["git", "init"], "git init"),
+                    (["git", "remote", "add", "origin", f"https://github.com/{repo}.git"], "git remote add"),
+                    (["git", "fetch", "--depth", "1", "origin", base_commit], "git fetch"),
+                ):
+                    step = subprocess.run(cmd, cwd=workspace_dir, capture_output=True, text=True, check=False)
+                    if step.returncode != 0:
+                        raise RuntimeError(f"{label} failed for {repo}@{base_commit}: {(step.stderr or '').strip()}")
+                _checkout_and_verify_base_commit(workspace_dir, repo, base_commit)
+                _prepare_repo_prerequisites(repo, workspace_dir)
+                return workspace_dir
             cloned = subprocess.run(
                 [
                     "git",
                     "clone",
-                    "--filter=blob:none",
-                    f"https://github.com/{repo}.git",
+                    "--no-checkout",
+                    "--dissociate",
                     "--reference",
                     str(cached_repo),
+                    f"https://github.com/{repo}.git",
                     str(workspace_dir),
                 ],
                 capture_output=True,
@@ -219,6 +266,7 @@ def setup_swebench_workspace(
             if cloned.returncode != 0:
                 raise RuntimeError(f"git clone failed for {repo}: {(cloned.stderr or '').strip()}")
             _checkout_and_verify_base_commit(workspace_dir, repo, base_commit)
+            _dissociate_reference_clone(workspace_dir, base_commit)
             _prepare_repo_prerequisites(repo, workspace_dir)
             return workspace_dir
 

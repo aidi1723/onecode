@@ -1,3 +1,4 @@
+import codecs
 import signal
 from dataclasses import dataclass, replace
 import json
@@ -524,6 +525,74 @@ def _docker_daemon_ready() -> bool:
     return _DOCKER_READY
 
 
+_INTERNAL_RECEIPT_LIMITS: dict[str, int] = {
+    "ONECODE_PYTEST_COMPLETION=": 4096,
+    "ONECODE_UNITTEST_COMPLETE=": 4096,
+    "ONECODE_UNITTEST_EXTERNAL_SKIP=": 8192,
+    "ONECODE_UNITTEST_CASES=": 32768,
+}
+_MAX_CONTROL_RECEIPT_LINES = 16
+_PREFLIGHT_DENIAL_PREFIXES = (
+    "workspace_escape_denied",
+    "control_plane_protected",
+    "sensitive_read_denied",
+)
+
+
+def _matched_receipt_prefix(line: str) -> str | None:
+    for prefix in _INTERNAL_RECEIPT_LIMITS:
+        if line.startswith(prefix):
+            return prefix
+    return None
+
+
+def _is_valid_control_receipt_line(line: str, prefix: str) -> bool:
+    max_bytes = _INTERNAL_RECEIPT_LIMITS[prefix]
+    if len(line.encode("utf-8", errors="replace")) > max_bytes:
+        return False
+    payload = line[len(prefix):]
+    try:
+        parsed = json.loads(payload)
+    except (ValueError, TypeError):
+        return False
+    return isinstance(parsed, (dict, list))
+
+
+def _extract_stream_receipts(text: str) -> list[str]:
+    extracted: list[str] = []
+    overflow_prefixes: set[str] = set()
+    for line in text.splitlines():
+        prefix = _matched_receipt_prefix(line)
+        if prefix is None:
+            continue
+        if len(extracted) >= _MAX_CONTROL_RECEIPT_LINES:
+            overflow_prefixes.add(prefix)
+            continue
+        if _is_valid_control_receipt_line(line, prefix):
+            extracted.append(line)
+        else:
+            extracted.append(f"{prefix}<invalid_receipt>")
+    for prefix in sorted(overflow_prefixes):
+        extracted.append(f"{prefix}<overflow_receipt>")
+    return extracted
+
+
+def _extract_control_receipts(stdout: str, stderr: str) -> dict[str, list[str]]:
+    out_lines = _extract_stream_receipts(stdout)
+    err_lines = _extract_stream_receipts(stderr)
+    if not out_lines and not err_lines:
+        return {}
+    return {"stdout": out_lines, "stderr": err_lines}
+
+
+def _preflight_denial_reason(stderr: str) -> str | None:
+    stripped = stderr.strip()
+    for prefix in _PREFLIGHT_DENIAL_PREFIXES:
+        if stripped.startswith(prefix + ":"):
+            return prefix
+    return None
+
+
 def _run_command(
     argv: list[str],
     workspace: Path,
@@ -667,6 +736,7 @@ class RunCommandTool(ToolDefinition):
         read_only_workspace: bool = False,
         deadline: float | None = None,
         sandbox_config: Any | None = None,
+        include_control_receipts: bool = False,
     ) -> dict[str, Any]:
         action = self.plan_action(params)
         from onecode.kernel.model_budget import current_model_budget
@@ -715,6 +785,17 @@ class RunCommandTool(ToolDefinition):
                 "stderr": partial_err[-100_000:],
                 "truncated": len(partial_out) > 100_000 or len(partial_err) > 100_000,
             }
+        raw_stdout, raw_stderr = stdout, stderr
+        control_receipts: dict[str, list[str]] = {}
+        if include_control_receipts:
+            from onecode.kernel.native_pytest import logical_pytest_command
+            from onecode.kernel.verifier import logical_unittest_command
+
+            if (
+                logical_pytest_command(action["argv"]) is not None
+                or logical_unittest_command(action["argv"]) is not None
+            ):
+                control_receipts = _extract_control_receipts(raw_stdout, raw_stderr)
         stdout = redact_sensitive_text(stdout, sensitive_values=sensitive_values)
         stderr = redact_sensitive_text(stderr, sensitive_values=sensitive_values)
         if stderr.strip() == "image_platform_mismatch":
@@ -735,14 +816,22 @@ class RunCommandTool(ToolDefinition):
             "stderr": stderr[-100_000:],
             "truncated": len(stdout) > 100_000 or len(stderr) > 100_000,
         }
+        if control_receipts:
+            result["control_receipts"] = control_receipts
         if returncode != 0:
-            from onecode.kernel.sandbox import container_executable_missing
+            preflight_reason = _preflight_denial_reason(stderr)
+            if preflight_reason is not None and returncode == 1 and not stdout.strip():
+                result["status"] = "blocked"
+                result["reason"] = preflight_reason
+                result["command_attempted"] = False
+            else:
+                from onecode.kernel.sandbox import container_executable_missing
 
-            missing_bin = container_executable_missing(stderr)
-            if missing_bin is not None:
-                result["status"] = "error"
-                result["reason"] = "tool_not_found"
-                result["missing_executable"] = missing_bin
+                missing_bin = container_executable_missing(stderr)
+                if missing_bin is not None:
+                    result["status"] = "error"
+                    result["reason"] = "tool_not_found"
+                    result["missing_executable"] = missing_bin
         return result
 
 
@@ -961,36 +1050,55 @@ def _stream_host_command(
         argv,
         cwd=workspace,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         env=environment if environment is not None else _command_environment(workspace),
         shell=False,
         start_new_session=True,
     )
-    chunks: list[str] = []
+    out_chunks: list[str] = []
+    err_chunks: list[str] = []
     deadline = time.monotonic() + timeout_seconds
     timed_out = False
     try:
-        if proc.stdout is None:
-            raise RuntimeError("command stdout was not captured")
-        while True:
+        if proc.stdout is None or proc.stderr is None:
+            raise RuntimeError("command stdio was not captured")
+        streams: dict[Any, list[str]] = {proc.stdout: out_chunks, proc.stderr: err_chunks}
+        decoders = {
+            proc.stdout: codecs.getincrementaldecoder("utf-8")("replace"),
+            proc.stderr: codecs.getincrementaldecoder("utf-8")("replace"),
+        }
+        open_streams = [proc.stdout, proc.stderr]
+        while open_streams:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 timed_out = True
                 break
-            ready, _, _ = select.select([proc.stdout], [], [], remaining)
+            ready, _, _ = select.select(open_streams, [], [], remaining)
             if not ready:
                 timed_out = True
                 break
-            chunk = os.read(proc.stdout.fileno(), 4096)
-            if not chunk:
-                break
-            text = chunk.decode("utf-8", errors="replace")
-            chunks.append(text)
-            on_output(text)
+            for pipe in ready:
+                chunk = os.read(pipe.fileno(), 4096)
+                if not chunk:
+                    tail = decoders[pipe].decode(b"", final=True)
+                    if tail:
+                        streams[pipe].append(tail)
+                        on_output(tail)
+                    open_streams.remove(pipe)
+                    continue
+                text = decoders[pipe].decode(chunk, final=False)
+                if text:
+                    streams[pipe].append(text)
+                    on_output(text)
         if timed_out:
             os.killpg(proc.pid, signal.SIGTERM)
-            raise subprocess.TimeoutExpired(argv, timeout_seconds)
-        return proc.wait(timeout=5), "".join(chunks), ""
+            raise subprocess.TimeoutExpired(
+                argv,
+                timeout_seconds,
+                output="".join(out_chunks),
+                stderr="".join(err_chunks),
+            )
+        return proc.wait(timeout=5), "".join(out_chunks), "".join(err_chunks)
     finally:
         if proc.poll() is None:
             try:
@@ -998,8 +1106,9 @@ def _stream_host_command(
             except OSError:
                 pass
             proc.wait(timeout=5)
-        if proc.stdout is not None:
-            proc.stdout.close()
+        for handle in (proc.stdout, proc.stderr):
+            if handle is not None:
+                handle.close()
 
 
 def sensitive_command_environment(workspace: Path) -> dict[str, str]:
@@ -1130,13 +1239,20 @@ def _is_sensitive_field_name(name: str) -> bool:
     return norm.endswith(_SENSITIVE_FIELD_SUFFIXES)
 
 
-def _redact_structured_value(value: Any) -> Any:
+def _redact_inline_patterns(text: str) -> str:
+    redacted = QUOTED_SENSITIVE_ASSIGNMENT_PATTERN.sub(_redact_quoted_match, text)
+    redacted = SENSITIVE_ASSIGNMENT_PATTERN.sub(_redact_plain_match, redacted)
+    redacted = SECRET_VALUE_PATTERN.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def _redact_structured_value(value: Any, *, redact_strings: bool = False) -> Any:
     if isinstance(value, dict):
         redacted: dict[Any, Any] = {}
         for k, v in value.items():
             if isinstance(k, str) and _is_sensitive_field_name(k):
                 if isinstance(v, dict) or isinstance(v, list):
-                    redacted[k] = _redact_structured_value(v)
+                    redacted[k] = _redact_structured_value(v, redact_strings=redact_strings)
                 elif isinstance(v, str):
                     redacted[k] = "[REDACTED]" if v else v
                 elif isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -1144,11 +1260,39 @@ def _redact_structured_value(value: Any) -> Any:
                 else:
                     redacted[k] = v
             else:
-                redacted[k] = _redact_structured_value(v)
+                redacted[k] = _redact_structured_value(v, redact_strings=redact_strings)
         return redacted
     if isinstance(value, list):
-        return [_redact_structured_value(item) for item in value]
+        return [_redact_structured_value(item, redact_strings=redact_strings) for item in value]
+    if redact_strings and isinstance(value, str):
+        return _redact_inline_patterns(value)
     return value
+
+
+def _try_redact_ndjson_document(text: str) -> str | None:
+    lines = text.splitlines(keepends=True)
+    if not any(line.strip() for line in lines):
+        return None
+    saw_json_dict = False
+    out: list[str] = []
+    for line in lines:
+        if not line.strip():
+            out.append(line)
+            continue
+        ending = "\r\n" if line.endswith("\r\n") else ("\n" if line.endswith("\n") else "")
+        body = line[: -len(ending)] if ending else line
+        parsed: Any = None
+        if body.lstrip().startswith("{"):
+            try:
+                parsed = json.loads(body)
+            except (ValueError, TypeError):
+                parsed = None
+        if isinstance(parsed, dict):
+            saw_json_dict = True
+            out.append(json.dumps(_redact_structured_value(parsed, redact_strings=True), ensure_ascii=False) + ending)
+        else:
+            out.append(_redact_inline_patterns(body) + ending)
+    return "".join(out) if saw_json_dict else None
 
 
 def _try_redact_json_document(text: str) -> str:
@@ -1161,7 +1305,7 @@ def _try_redact_json_document(text: str) -> str:
         return text
     if not isinstance(parsed, (dict, list)):
         return text
-    redacted_obj = _redact_structured_value(parsed)
+    redacted_obj = _redact_structured_value(parsed, redact_strings=True)
     dumped = json.dumps(redacted_obj, ensure_ascii=False)
     if text.endswith("\n") and not dumped.endswith("\n"):
         dumped += "\n"
@@ -1205,8 +1349,18 @@ def redact_sensitive_text(text: str, *, sensitive_values: tuple[str, ...] | None
     redacted = text
     for value in sensitive_values if sensitive_values is not None else _sensitive_environment_values():
         redacted = redacted.replace(value, "[REDACTED]")
-    redacted = _try_redact_json_document(redacted)
-    redacted = QUOTED_SENSITIVE_ASSIGNMENT_PATTERN.sub(_redact_quoted_match, redacted)
-    redacted = SENSITIVE_ASSIGNMENT_PATTERN.sub(_redact_plain_match, redacted)
-    redacted = SECRET_VALUE_PATTERN.sub("[REDACTED]", redacted)
-    return redacted
+    single_json = _try_redact_json_document(redacted)
+    if single_json != redacted:
+        return single_json
+    stripped = redacted.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            parsed = json.loads(redacted)
+        except (ValueError, TypeError):
+            parsed = None
+        if isinstance(parsed, (dict, list)):
+            return single_json
+    ndjson_redacted = _try_redact_ndjson_document(redacted)
+    if ndjson_redacted is not None:
+        return ndjson_redacted
+    return _redact_inline_patterns(redacted)

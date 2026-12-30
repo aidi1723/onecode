@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.9.10`）
+### 自托管受控自主编码智能体内核（`v1.9.11`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.9.10)                                     |
+|                                        OneCode Kernel (v1.9.11)                                     |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -329,12 +329,13 @@ Full options & environment variables: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE
 
 For reproducible offline suites, multi-file holdout runners (`hard_v1`, `unseen_v2`), and SWE-bench Lite commands, see **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
-### Phase Closeout & Live Docker Holdout Summary (`v1.9.10`) / 阶段收尾与真容器实测汇总
+### Phase Closeout & Live Docker Validation Summary (`v1.9.11`) / 阶段收尾与真容器复测汇总
 
-- **Current Release**: **`v1.9.10`** (`1aef56d`, tag `v1.9.10`) — closes `v1.6.0`–`v1.9.10` shell fusion (LibreChat `v0.8.9`, TUI retired), multi-language native verifiers (Python/Go/Rust/Cargo workspaces/Node), WAL/lock hardening, and multi-round security/correctness audits.
-- **Live Docker-Sandboxed `unseen_v2` (`repeats=2`, 8 trials, `--sandbox auto`)**: **`8/8` container-effective (`sandbox_denied=False`)**, **`6/8` pass & `deliverable=True` (`state=63`; `6/7` excluding 1 upstream HTTP `524` timeout)**, `pass@2 = 4/4`, **`8/8` tests untampered**, **`0` regressions**, median `7.5` turns / `63,850` tokens (`0` repeated reads, `0` probes).
-- **Verification Gates**: **`3,066` tests OK** (`skipped=6`), `verify.sh --skip-tests` (`compileall`, `source-quality`, `uv-lock-check`, `ruff`, `mypy` `169` files, `doctor` ok), `verify-meta.sh` OK, `audit-self --no-unittest` OK, `security_benchmark.py` **`22/22`**, sanitization scan **`0` hits**.
-- **Closing Report**: `claims_mainstream_parity: false` — see **[docs/RELEASE_CLOSEOUT_v1.9.10.md](docs/RELEASE_CLOSEOUT_v1.9.10.md)** for full release progression, per-trial breakdowns, and known boundaries.
+- **Current Release**: **`v1.9.11`** (annotated tag `v1.9.11`) — closes `v1.9.10` live audit root causes with opt-in/guarded/sentinel `control_receipts`, mixed NDJSON + plain-log redaction, dual-pipe incremental UTF-8 streaming, preflight denial vs sticky post-exec tamper separation, narrowed inline `python -c` probe recovery, and SWE-bench offline clone/container scoring isolation.
+- **Independent Cross-Audit**: Two-round read-only Gemini App review (`Neon`) — Round 1 `REJECT` (6 findings) -> all fixed + sentinel PoC hardening -> Round 2 **`ACCEPT`** (`0` blockers).
+- **Live Docker Re-Tests (`v1.9.11`)**: `py_pytest` **`completed` & `verifier_passed=True`** (30s), `django__django-11099` **`completed` & `resolved`** (172s), `pytest-dev__pytest-5692` **`completed` & `resolved`** (221s; model also edited `src/_pytest/config/argparsing.py`). Prior `v1.9.10` `unseen_v2` (`repeats=2`): `8/8` container-effective, `6/8` pass & `deliverable=True` (`6/7` ex-HTTP `524`), `0` regressions.
+- **Verification Gates**: **`3,079` tests OK** (`skipped=6`, `178.523s`), `verify.sh --skip-tests` (`compileall`, `source-quality`, `uv-lock-check`, `ruff`, `mypy` `169` files, `doctor` ok), `verify-meta.sh` `14/14` OK, `audit-self --no-unittest` OK, sanitization scan **`0` hits**.
+- **Closing Report**: `claims_mainstream_parity: false` — see **[docs/RELEASE_CLOSEOUT_v1.9.11.md](docs/RELEASE_CLOSEOUT_v1.9.11.md)** (prior phase: **[docs/RELEASE_CLOSEOUT_v1.9.10.md](docs/RELEASE_CLOSEOUT_v1.9.10.md)**).
 
 ### Historical Phase Closeout (`v1.5.0` / `v1.5.1`) / 历史阶段收尾汇总
 

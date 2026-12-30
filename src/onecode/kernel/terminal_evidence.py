@@ -97,8 +97,29 @@ def _classify_terminal_outcome_fail_closed(status: str, reason: str | None) -> d
         "step_recoverable": recoverable,
         # The fixed state classification describes an outcome; the terminal
         # policy decides whether that outcome ends this multi-turn session.
-        "session_action": "halt" if status == "halted" or reason == "preset_test_immutable" else "continue",
+        "session_action": (
+            "halt"
+            if status == "halted" or reason in {"preset_test_immutable", "workspace_destruction_detected"}
+            else "continue"
+        ),
     }
+
+
+def _sticky_security_breach_observation(session: Any) -> TerminalObservation | None:
+    """Keep finish blocked after any post-execution control-plane or source-deletion breach."""
+    for step in session.steps:
+        obs = step.observation
+        if (
+            getattr(obs, "command_attempted", False)
+            and obs.reason in {"control_plane_protected", "workspace_destruction_detected"}
+        ):
+            return TerminalObservation(
+                action_type="finish",
+                status="halted",
+                reason=obs.reason,
+                stderr=f"Cannot finish: a prior executed command violated workspace integrity ({obs.reason}).",
+            )
+    return None
 
 def _apply_fail_closed_outcome(res: dict[str, Any]) -> dict[str, Any]:
     """Enforce fail-closed halted status when an outcome carries an unmapped reason."""

@@ -27,6 +27,15 @@ _VERIFICATION_INDICATORS = frozenset({
 
 _LOCATE_OUTPUT_PATH_RE = re.compile(r"[•←]\s+([^\s:]+):")
 
+PREFLIGHT_DENIAL_REASONS: frozenset[str] = frozenset({
+    "workspace_escape_denied",
+    "sensitive_read_denied",
+    "control_plane_protected",
+    "scope_violation",
+    "approval_required",
+    "approval_denied",
+})
+
 GUARD_AND_ENV_DENIAL_REASONS: frozenset[str] = frozenset({
     "unproven_test_path_command",
     "repeated_unproven_test_command",
@@ -125,6 +134,7 @@ def _extract_step_fields(step: Any) -> dict[str, Any]:
         "changed_paths": field(obs, "changed_paths"),
         "content_changes": field(obs, "content_changes", {}) or {},
         "hard_gate_rollback": rollback,
+        "command_attempted": bool(field(obs, "command_attempted", False)),
     }
 
 
@@ -466,6 +476,26 @@ def is_sandbox_masked_git_observation(step_or_fields: Any) -> bool:
     return all(PathGuard.is_sensitive_read_path(Path(path)) for path in unhashable)
 
 
+def is_preflight_denial_observation(step_or_fields: Any, *, reason: str | None = None) -> bool:
+    """True only when a command/action was denied BEFORE execution started.
+
+    Post-execution integrity breaches (e.g. control_plane_protected or
+    workspace_destruction_detected with command_attempted=True or exit_code set)
+    must never match this exemption.
+    """
+    if isinstance(step_or_fields, dict) and "action_type" in step_or_fields and "status" in step_or_fields:
+        fields = step_or_fields
+    else:
+        fields = _extract_step_fields(step_or_fields)
+    eff_reason = str(reason if reason is not None else (fields.get("reason") or ""))
+    if eff_reason not in PREFLIGHT_DENIAL_REASONS:
+        return False
+    status = str(fields.get("status") or "")
+    attempted = bool(fields.get("command_attempted", False))
+    exit_code = fields.get("exit_code")
+    return status in {"blocked", "error"} and not attempted and exit_code is None
+
+
 def is_substantive_execution_failure(step_or_fields: Any, *, reason: str | None = None) -> bool:
     """Distinguish true runtime/code/test failures from guard/sandbox denials."""
     if isinstance(step_or_fields, dict) and "action_type" in step_or_fields and "status" in step_or_fields:
@@ -474,6 +504,8 @@ def is_substantive_execution_failure(step_or_fields: Any, *, reason: str | None 
         fields = _extract_step_fields(step_or_fields)
     eff_reason = reason if reason is not None else fields.get("reason")
     if eff_reason and str(eff_reason) in GUARD_AND_ENV_DENIAL_REASONS:
+        return False
+    if is_preflight_denial_observation(fields, reason=eff_reason if isinstance(eff_reason, str) else None):
         return False
     if is_unavailable_pytest_observation(fields):
         return False

@@ -7,6 +7,7 @@ import subprocess
 import time
 
 from dataclasses import replace
+from types import SimpleNamespace
 from onecode.kernel.command_signature import normalize_command_signature
 from onecode.kernel.execution_scope import ExecutionScope
 from onecode.kernel.path_guard import (
@@ -548,6 +549,8 @@ def _invoke_run_command_tool(
             kwargs["read_only_workspace"] = True
         if sandbox_config is not None and "sandbox_config" in sig.parameters:
             kwargs["sandbox_config"] = sandbox_config
+        if "include_control_receipts" in sig.parameters:
+            kwargs["include_control_receipts"] = True
     except (ValueError, TypeError):
         pass
     return record(tool.execute(params, workspace, **kwargs))
@@ -1001,9 +1004,10 @@ def _execute_command_raw(
             _restore_control_plane_state(session.workspace, pre_control_hashes, pre_control_bytes)
             return TerminalObservation(
                 action_type="command",
-                status="blocked",
+                status="halted",
                 exit_code=code,
                 reason="control_plane_protected",
+                command_attempted=True,
                 stdout=res.get("stdout") or "",
                 stderr="Control plane protection active: Command modified protected control plane files. Control plane files are strictly immutable.",
             )
@@ -1027,9 +1031,10 @@ def _execute_command_raw(
                         pass
             return TerminalObservation(
                 action_type="command",
-                status="blocked",
+                status="halted",
                 exit_code=code,
                 reason="workspace_destruction_detected",
+                command_attempted=True,
                 stdout=res.get("stdout") or "",
                 stderr=f"Integrity protection active: Command deleted core workspace source files ({', '.join(deleted[:5])}).",
             )
@@ -1054,7 +1059,8 @@ def _execute_command_raw(
             action_type="command", status=status, reason=res.get("reason"), exit_code=code, stdout=out_str, stderr=err_str,
             executed_command=tuple(res.get("executed_command") or action.command),
             logical_command=tuple(res.get("logical_command") or action.command),
-            command_attempted=True, environment_id=str(res.get("environment_id") or ""),
+            command_attempted=bool(res.get("command_attempted", True)),
+            environment_id=str(res.get("environment_id") or ""),
         )
         observation = _attach_mutations(session, observation, pre_hashes, post_hashes)
         observation = _annotate_command_observation(
@@ -1075,6 +1081,24 @@ def _execute_command_raw(
             session._command_reconciliation_error = True
 
 
+def _receipt_streams(res: Mapping[str, Any], observation: TerminalObservation) -> tuple[str, str]:
+    """Re-attach in-memory raw guard receipt lines strictly for verification parsing."""
+    receipts = res.get("control_receipts")
+    if not isinstance(receipts, Mapping):
+        return observation.stdout, observation.stderr
+    out_lines = [line for line in receipts.get("stdout") or () if isinstance(line, str)]
+    err_lines = [line for line in receipts.get("stderr") or () if isinstance(line, str)]
+
+    def _replace_receipt_lines(text: str, raw_lines: list[str]) -> str:
+        if not raw_lines:
+            return text
+        prefixes = tuple(line.split("=", 1)[0] + "=" for line in raw_lines if "=" in line)
+        kept = [line for line in text.splitlines() if not (prefixes and line.startswith(prefixes))]
+        return "\n".join([*kept, *raw_lines]) + ("\n" if text.endswith("\n") or raw_lines else "")
+
+    return _replace_receipt_lines(observation.stdout, out_lines), _replace_receipt_lines(observation.stderr, err_lines)
+
+
 def _record_command_target_verification(
     session: Any,
     res: Mapping[str, Any],
@@ -1084,16 +1108,25 @@ def _record_command_target_verification(
 ) -> TerminalObservation:
     pytest_token = res.get("pytest_completion_token") if isinstance(res.get("pytest_completion_token"), str) else None
     logical_cmd = observation.logical_command or observation.executed_command
+    verify_stdout, verify_stderr = _receipt_streams(res, observation)
     if pytest_token is not None and observation.exit_code == 0:
         verdict = native_completed_verdict(
-            logical_cmd, 0, observation.stdout, observation.stderr,
+            logical_cmd, 0, verify_stdout, verify_stderr,
             completion_token=pytest_token,
             allow_skipped=_command_allow_skipped(session, logical_cmd),
         )
         if verdict is not None and verdict[0] != "passed":
             observation = replace(observation, status="error", reason=verdict[1] or "verifier_empty_or_aborted")
+    verify_obs = SimpleNamespace(
+        status=observation.status,
+        exit_code=observation.exit_code,
+        stdout=verify_stdout,
+        stderr=verify_stderr,
+        reason=observation.reason,
+        executed_command=observation.executed_command,
+    )
     record = record_target_verification(
-        session.verifier_spec, logical_cmd, observation,
+        session.verifier_spec, logical_cmd, verify_obs,
         workspace=session.workspace, source_before=pre_hashes, source_after=post_hashes,
         test_hashes=session.initial_test_hashes, changed_paths=observation.changed_paths or (),
         require_guarded_unittest=True,

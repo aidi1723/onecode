@@ -429,6 +429,8 @@ def execute_step(
                     output = tool.execute(tool_call.params, workspace, deadline=deadline)
                 else:
                     output = tool.execute(tool_call.params, workspace)
+                if isinstance(output, dict) and "control_receipts" in output:
+                    output = {k: v for k, v in output.items() if k != "control_receipts"}
                 status = "completed"
                 reason = None
                 if isinstance(output, dict):
