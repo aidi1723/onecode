@@ -248,9 +248,11 @@ def cli_evidence_defaults() -> tuple[str, str]:
 
 
 def build_parser(*, include_experimental: bool = False, prog: str = "onecode") -> argparse.ArgumentParser:
+    from onecode import __version__
     from onecode.cli_commands.read_only import register_read_only_commands
 
     parser = argparse.ArgumentParser(prog=prog)
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
     subparsers = parser.add_subparsers(dest="subcommand", required=True)
 
     run_parser = subparsers.add_parser("run")

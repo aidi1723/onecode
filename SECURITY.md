@@ -2,12 +2,12 @@
 
 ## Supported Versions
 
-Security support currently applies to the active public release line (`1.7.0`).
+Security support currently applies to the active public release line (`1.9.x`, current release `1.9.12`).
 
 ## Reporting A Vulnerability
 
 Please report security vulnerabilities privately via **GitHub Private Security Advisories** in your repository fork or upstream mirror:
-- `https://github.com/onecode-org/onecode/security/advisories/new`
+- `https://github.com/<owner>/<repo>/security/advisories/new`
 
 Do not file public issues for vulnerabilities that could expose local files,
 credentials, model provider keys, or workspace data.
@@ -21,7 +21,7 @@ OneCode is a local kernel. These controls are enforced in the current tree:
 - `onecode mcp` tools (`onecode_run_task`, `onecode_resume`, `onecode_inspect`, `onecode_verify`, etc.) enforce `ONECODE_ALLOWED_WORKSPACE_ROOTS`, never return API keys, and under LibreChat `v0.8.9` lock `endpoints.agents.capabilities` to `['tools', 'ask_user_question', 'tool_intents']` with `toolApproval.allowAlways: false` requiring explicit popup approval before execution tools run
 - approval plans are authenticated with a private HMAC key under `ONECODE_HOME`
 - verifier commands cannot impersonate Python by path, and verifier processes do not inherit API keys
-- local HTTP requests must target the loopback listener; non-JSON content types are rejected
+- local HTTP requests must target the loopback listener (`127.0.0.1`, `localhost`, `[::1]`) with a matching bound port to block DNS rebinding (`SEC-17`); non-JSON content types are rejected. Cross-host access to `onecode serve` must sit behind an authenticated reverse proxy that forwards a loopback `Host` header
 - changing a model endpoint's host does not reuse the stored API key
 - shell startup rejects published default passwords (`dev-local-token` and `OneCode123!`)
 

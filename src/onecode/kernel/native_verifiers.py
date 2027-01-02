@@ -17,9 +17,14 @@ def native_test_runner(command: Sequence[str]) -> tuple[str, list[str]] | None:
         return None
     if command[0] in {'pytest', 'py.test'}:
         return 'pytest', list(command[1:])
-    if command[0] in {'python', 'python3'} or re.fullmatch(r'python3\.\d+', PurePosixPath(command[0]).name):
-        if list(command[1:3]) == ['-m', 'pytest']:
-            return 'pytest', list(command[3:])
+    if '/' in command[0] or '\\' in command[0]:
+        from onecode.kernel.verifier import _python_executable_allowed
+
+        is_python = _python_executable_allowed(command[0])
+    else:
+        is_python = command[0] in {'python', 'python3'} or bool(re.fullmatch(r'python3\.\d+', command[0]))
+    if is_python and list(command[1:3]) == ['-m', 'pytest']:
+        return 'pytest', list(command[3:])
     if command[0] in {'cargo', 'go', 'npm'} and list(command[1:2]) == ['test']:
         return command[0], list(command[2:])
     if command[0] == 'node' and list(command[1:2]) == ['--test']:

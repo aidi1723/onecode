@@ -1,5 +1,5 @@
 # OneCode — Self-Hosted Bounded Autonomous Agent Kernel (Bounded Preview)
-### 自托管受控自主编码智能体内核（`v1.9.11`）
+### 自托管受控自主编码智能体内核（`v1.9.12`）
 
 OneCode is a **self-hosted, bounded-preview** autonomous coding agent kernel (`claims_mainstream_parity: false`, zero runtime third-party kernel dependencies) built for controlled code generation, automated repair, and offline validation across engineering and industrial/IIoT automation workflows — emphasizing **deterministic delivery gates, anti-tamper protection, and compact context projection**.
 
@@ -14,7 +14,7 @@ OneCode 是一个**自托管、受控工程预览级（Bounded Preview）**自�
 
 ```
 +----------------------------------------------------------------------------------------------------+
-|                                        OneCode Kernel (v1.9.11)                                     |
+|                                        OneCode Kernel (v1.9.12)                                     |
 +------------------------------------+----------------------------------+----------------------------+
 | 1. Bounded Execution Safety        | 2. Compact Context Projection    | 3. Gateway Jitter Resilience|
 | - Kernel-isolated Verifier gate    | - Compact shell_projection diff  | - Native SSE chunked stream|
@@ -263,11 +263,11 @@ ONECODE_API_TOKEN=<local-token> python3 -m onecode serve --host 127.0.0.1 --port
 onecode shell --workspace ./my-project
 ```
 The self-built Textual TUI was removed in `v1.6.0`; headless SSH workflows use CLI (`onecode run-model`, `onecode run`, `onecode inspect`), while interactive chat runs through the external **LibreChat `v0.8.9`** shell (`librechat.onecode.yaml` `version: 1.3.19`, `titleConvo: true` with Simplified Chinese `titlePrompt`, `SCHEDULES_SINGLE_PROCESS=true`, and reproducible `zh-Hans` localization overlay via `scripts/apply_librechat_zh_hans.py` + `scripts/librechat_zh_hans_overlay.json`) combining:
-- **Native MCP + `toolApproval` Popup (`ENDPOINTS=custom,agents`)**: Idempotently pre-seeds the default Chinese agent (`OneCode 内核助手`, synced on workspace change via `PATCH /api/agents/{id}`) bound to the 10-tool `onecode mcp` stdio server (with `notifications/progress` streaming when `_meta.progressToken` is supplied); read-only tools auto-allow (`doctor`, `ledger`, `locate`, `audit`, `inspect`, `verifier_presets`) while mutating/execution tools trigger LibreChat native Chinese approval cards (`onecode_run_task`, `onecode_resume`, `onecode_verify`, `onecode_sandbox`; `allowAlways: false`, MongoDB checkpointer).
+- **Native MCP + `toolApproval` Popup (`ENDPOINTS=custom,agents`)**: Idempotently pre-seeds the default Chinese agent (`OneCode 内核助手`, synced on workspace change via `PATCH /api/agents/{id}`) bound to the 11-tool `onecode mcp` stdio server (with `notifications/progress` streaming when `_meta.progressToken` is supplied); read-only tools auto-allow (`doctor`, `ledger`, `locate`, `audit`, `inspect`, `verifier_presets`) while mutating/execution tools trigger LibreChat native Chinese approval cards (`onecode_run_task`, `onecode_resume`, `onecode_verify`, `onecode_sandbox`, `onecode_recover_workspace`; `allowAlways: false`, MongoDB checkpointer).
 - **Direct Bridge (`onecode serve`)**: `ONECODE_APPROVAL_MODE=scoped_auto`, `ONECODE_EXECUTION_SCOPE=patch_guarded`, `ONECODE_ROLLBACK_ON_FAILURE=1`, OpenAI `tools`/`tool_calls` passthrough (streaming & non-streaming), `read_task -> read_only`, multi-turn context carryover, standard OpenAI SSE progress (`ONECODE_STREAM_CHAT=1`), and stateless chat controls (`/help`, `/status`, `/runs`, `/inspect`, `/doctor`, `/verifiers`, `/verify`, `/use`, `/phased`, `/readonly`, `/run`, `/resume`).
 
 自研 Textual TUI 已于 `v1.6.0` 剥离：无界面 SSH 场景直接使用 CLI（`onecode run-model` / `run` / `inspect`），交互式对话界面统一由外部 **LibreChat `v0.8.9`** 壳（`librechat.onecode.yaml` `version: 1.3.19`、`titleConvo: true` 简体中文自动标题、`SCHEDULES_SINGLE_PROCESS=true`，并提供可复现的 `zh-Hans` 汉化补丁脚本 `scripts/apply_librechat_zh_hans.py` + `scripts/librechat_zh_hans_overlay.json`）驱动，同时提供：
-- **原生 MCP + `toolApproval` 审批弹窗（`ENDPOINTS=custom,agents`）**：启动时幂等预置并按工作区同步默认中文智能体「**OneCode 内核助手**」（`PATCH /api/agents/{id}`），绑定 10 工具 `onecode mcp` stdio 服务（支持 `_meta.progressToken` 触发 `notifications/progress` 逐轮进度通知）；只读诊断免批自动运行（`doctor`、`ledger`、`locate`、`audit`、`inspect`、`verifier_presets`），写盘/执行/验证/沙箱触发 LibreChat 原生中文审批卡片（`onecode_run_task`、`onecode_resume`、`onecode_verify`、`onecode_sandbox`；`allowAlways: false` + MongoDB 持久化挂起）。
+- **原生 MCP + `toolApproval` 审批弹窗（`ENDPOINTS=custom,agents`）**：启动时幂等预置并按工作区同步默认中文智能体「**OneCode 内核助手**」（`PATCH /api/agents/{id}`），绑定 11 工具 `onecode mcp` stdio 服务（支持 `_meta.progressToken` 触发 `notifications/progress` 逐轮进度通知）；只读诊断免批自动运行（`doctor`、`ledger`、`locate`、`audit`、`inspect`、`verifier_presets`），写盘/执行/验证/沙箱/基线恢复触发 LibreChat 原生中文审批卡片（`onecode_run_task`、`onecode_resume`、`onecode_verify`、`onecode_sandbox`、`onecode_recover_workspace`；`allowAlways: false` + MongoDB 持久化挂起）。
 - **直连桥接网关（`onecode serve`）**：默认启用 `agent_mode=terminal`、`ONECODE_APPROVAL_MODE=scoped_auto`、`ONECODE_EXECUTION_SCOPE=patch_guarded`、`ONECODE_ROLLBACK_ON_FAILURE=1`、OpenAI `tools`/`tool_calls` 透传（流式与非流式）、`read_task` 自动只读降权、多轮上下文注入、标准 OpenAI SSE 进度流，以及会话级无状态指令（`/help`、`/status`、`/runs`、`/inspect`、`/doctor`、`/verifiers`、`/verify`、`/use`、`/phased`、`/readonly`、`/run`、`/resume`）。
 
 ### 2. Verifier Policy, Bounded Runs & Ledger Audit / 策略门禁、断点续传与账本审计
@@ -329,13 +329,11 @@ Full options & environment variables: [docs/CLI_REFERENCE.md](docs/CLI_REFERENCE
 
 For reproducible offline suites, multi-file holdout runners (`hard_v1`, `unseen_v2`), and SWE-bench Lite commands, see **[docs/BENCHMARKS.md](docs/BENCHMARKS.md)**.
 
-### Phase Closeout & Live Docker Validation Summary (`v1.9.11`) / 阶段收尾与真容器复测汇总
+### Final Closeout & Audit Summary (`v1.9.12`) / 最终收尾与全面复审汇总
 
-- **Current Release**: **`v1.9.11`** (annotated tag `v1.9.11`) — closes `v1.9.10` live audit root causes with opt-in/guarded/sentinel `control_receipts`, mixed NDJSON + plain-log redaction, dual-pipe incremental UTF-8 streaming, preflight denial vs sticky post-exec tamper separation, narrowed inline `python -c` probe recovery, and SWE-bench offline clone/container scoring isolation.
-- **Independent Cross-Audit**: Two-round read-only Gemini App review (`Neon`) — Round 1 `REJECT` (6 findings) -> all fixed + sentinel PoC hardening -> Round 2 **`ACCEPT`** (`0` blockers).
-- **Live Docker Re-Tests (`v1.9.11`)**: `py_pytest` **`completed` & `verifier_passed=True`** (30s), `django__django-11099` **`completed` & `resolved`** (172s), `pytest-dev__pytest-5692` **`completed` & `resolved`** (221s; model also edited `src/_pytest/config/argparsing.py`). Prior `v1.9.10` `unseen_v2` (`repeats=2`): `8/8` container-effective, `6/8` pass & `deliverable=True` (`6/7` ex-HTTP `524`), `0` regressions.
-- **Verification Gates**: **`3,079` tests OK** (`skipped=6`, `178.523s`), `verify.sh --skip-tests` (`compileall`, `source-quality`, `uv-lock-check`, `ruff`, `mypy` `169` files, `doctor` ok), `verify-meta.sh` `14/14` OK, `audit-self --no-unittest` OK, sanitization scan **`0` hits**.
-- **Closing Report**: `claims_mainstream_parity: false` — see **[docs/RELEASE_CLOSEOUT_v1.9.11.md](docs/RELEASE_CLOSEOUT_v1.9.11.md)** (prior phase: **[docs/RELEASE_CLOSEOUT_v1.9.10.md](docs/RELEASE_CLOSEOUT_v1.9.10.md)**).
+- **Current Release**: **`v1.9.12`** (annotated tag `v1.9.12`) — closes the 4 final P3 polish items from the 7-dimension `v1.9.11` closeout audit: path-qualified trusted Python `-m pytest` recognition in `native_test_runner()`, symmetric redacted `exit_code`/`stdout_tail`/`stderr_tail` output on auto-detected MCP `onecode_verify`, top-level `onecode -V` / `--version`, and `SECURITY.md` / `README.md` alignment (`1.9.x`, fork-neutral advisory URL, loopback reverse-proxy note, 11-tool MCP list).
+- **Verification Gates**: **`3,082` tests OK** (`skipped=6`, `171.073s`), `verify.sh --skip-tests` (`compileall`, `source-quality`, `uv-lock-check`, `ruff`, `mypy` `169` files, `doctor` ok), `verify-meta.sh` `14/14` OK, `security_benchmark.py` **`22/22`**, `bench_industrial.py --run-redlines` **`100.0%`**, clean-venv wheel install (`50/50` core acceptance OK), `audit-self --no-unittest` OK, sanitization scan **`0` hits**.
+- **Closing Report**: `claims_mainstream_parity: false` — see **[docs/RELEASE_CLOSEOUT_v1.9.12.md](docs/RELEASE_CLOSEOUT_v1.9.12.md)** (prior reports: **[docs/RELEASE_CLOSEOUT_v1.9.11.md](docs/RELEASE_CLOSEOUT_v1.9.11.md)** · **[docs/RELEASE_CLOSEOUT_v1.9.10.md](docs/RELEASE_CLOSEOUT_v1.9.10.md)**).
 
 ### Historical Phase Closeout (`v1.5.0` / `v1.5.1`) / 历史阶段收尾汇总
 

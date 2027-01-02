@@ -1,5 +1,14 @@
 # Changelog
 
+## [1.9.12] - 2027-01-02
+
+### Fixed & Polished
+- **Path-Qualified Python `-m pytest` Recognition (`native_verifiers.py`)**: Delegated path-qualified interpreter tokens in `native_test_runner()` to `_python_executable_allowed()` so trusted interpreters such as `<venv>/bin/python -m pytest` are recognized and guarded consistently while untrusted workspace shadows (`/workspace/evil/python3`, `/workspace/evil/python3.12`) remain rejected.
+- **MCP `onecode_verify` Response Symmetry (`mcp_server.py`)**: Unified the auto-detected `onecode_verify` response with the explicit-verifier branch to include `exit_code`, redacted `stdout_tail`, and redacted `stderr_tail`.
+- **Top-Level CLI Version Flag (`cli.py`)**: Added `-V` / `--version` on the top-level `onecode` parser (`onecode 1.9.12`) without interfering with `release snapshot/stage --version`.
+- **Security & Shell Documentation Alignment (`SECURITY.md`, `README.md`, `DESIGN.md`, `docs/INDEX.md`)**: Updated `SECURITY.md` supported version line to `1.9.x` (`1.9.12`), neutralized the security-advisory URL template to `<owner>/<repo>`, documented the loopback `Host` / DNS-rebinding (`SEC-17`) reverse-proxy boundary, aligned `README.md` MCP tool count/approval list (`11` tools incl. `onecode_recover_workspace`), and added `docs/RELEASE_CLOSEOUT_v1.9.12.md`.
+- **Tests**: Added `tests/test_v1912_final_polish.py`.
+
 ## [1.9.11] - 2026-12-30
 
 ### Fixed & Hardened

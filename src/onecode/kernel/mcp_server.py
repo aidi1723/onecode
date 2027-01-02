@@ -360,10 +360,15 @@ def _verify(workspace: Path, verifier: str | None = None) -> dict[str, Any]:
         default_spec,
         sandbox_config=SandboxConfig(workspace=workspace, timeout_seconds=60),
     )
+    from onecode.kernel.execution_tools import redact_sensitive_text
+
     return {
         "status": checked.status,
         "reason": checked.reason,
         "verifier_id": checked.id,
+        "exit_code": checked.exit_code,
+        "stdout_tail": redact_sensitive_text(checked.stdout_tail)[-1000:],
+        "stderr_tail": redact_sensitive_text(checked.stderr_tail)[-1000:],
         "workspace": str(workspace),
     }
 
